@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   PlusCircle,
   X,
@@ -23,7 +23,13 @@ export const WantedBoardPage: React.FC<WantedBoardPageProps> = ({ onOpenChat, on
     currentUser,
     startChatWithStudent,
     pushToast,
+    loadLiveWantedRequests,
   } = useApp();
+
+  // Re-hydrate wanted requests on page mount
+  useEffect(() => {
+    loadLiveWantedRequests();
+  }, []);
 
   const isLoggedIn = currentUser.id !== 'guest' && Boolean(currentUser.email) && currentUser.verified;
 

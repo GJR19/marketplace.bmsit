@@ -25,7 +25,7 @@ import {
   Maximize2,
   X,
 } from 'lucide-react';
-import { useApp, safeLocalStorage } from '../context/AppContext';
+import { useApp, safeLocalStorage, STORAGE_KEYS } from '../context/AppContext';
 import { Product, Student, ProductCategory, ListingStatus, WantedRequest } from '../types';
 import { ConfirmModal } from '../components/common/ConfirmModal';
 import { UserAvatar } from '../components/common/UserAvatar';
@@ -309,8 +309,46 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         setDbUsers(loadedUsers);
       }
 
-      // 3. Fetch live wanted requests directly from table AND admin RPC
+      // 3. Fetch live wanted requests from Serverless API, Supabase table, AND admin RPC
       let loadedWanted: WantedRequest[] = [];
+
+      // Try serverless backend API first
+      try {
+        const apiRes = await fetch('/api/wanted-requests');
+        if (apiRes.ok) {
+          const apiJson = await apiRes.json();
+          if (apiJson && Array.isArray(apiJson.data) && apiJson.data.length > 0) {
+            loadedWanted = apiJson.data.map((row: any) => {
+              const student =
+                loadedUsers.find((u) => u.id === row.requester_id) ||
+                students.find((s) => s.id === row.requester_id);
+              return {
+                id: row.id,
+                title: row.title,
+                category: row.category as ProductCategory,
+                description: row.description || '',
+                maxBudget: row.max_budget ? Number(row.max_budget) : undefined,
+                studentId: row.requester_id,
+                studentName: row.requester?.full_name || row.student_name || student?.full_name || student?.name || 'BMSIT Student',
+                studentUSN: row.requester?.usn || row.student_usn || student?.usn || '1BY24XX000',
+                studentBranch: row.requester?.branch || row.student_branch || student?.branch || 'Engineering',
+                studentAdmissionYear:
+                  Number(row.requester?.admission_year || row.student_admission_year || student?.admission_year || student?.admissionYear) ||
+                  2024,
+                status:
+                  row.status === 'pending' || row.status === 'pending_approval'
+                    ? 'pending_approval'
+                    : row.status || 'open',
+                responses: [],
+                postedDate: row.created_at
+                  ? row.created_at.split('T')[0]
+                  : new Date().toISOString().split('T')[0],
+              };
+            });
+          }
+        }
+      } catch {}
+
       try {
         const { data: directWanted } = await supabase
           .from('wanted_requests')
@@ -318,7 +356,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           .order('created_at', { ascending: false });
 
         if (directWanted && directWanted.length > 0) {
-          loadedWanted = directWanted.map((row: any) => {
+          const tableMapped = directWanted.map((row: any) => {
             const student =
               loadedUsers.find((u) => u.id === row.requester_id) ||
               students.find((s) => s.id === row.requester_id);
@@ -345,6 +383,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 : new Date().toISOString().split('T')[0],
             };
           });
+          const wantedMap = new Map<string, WantedRequest>();
+          loadedWanted.forEach((r) => wantedMap.set(r.id, r));
+          tableMapped.forEach((r) => wantedMap.set(r.id, r));
+          loadedWanted = Array.from(wantedMap.values());
         }
       } catch {}
 
@@ -380,7 +422,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
       // Also merge any wanted requests stored in safeLocalStorage
       try {
-        const savedWanted = safeLocalStorage.getItem('marketplace_bmsit_wanted_v4');
+        const savedWanted = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
         if (savedWanted) {
           const localReqs: WantedRequest[] = JSON.parse(savedWanted);
           const wantedMap = new Map<string, WantedRequest>();
@@ -423,19 +465,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const currentWantedRequests = useMemo(() => {
     const map = new Map<string, WantedRequest>();
     try {
-      const saved = safeLocalStorage.getItem('marketplace_bmsit_wanted_v4');
+      const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
       if (saved) {
         const parsed: WantedRequest[] = JSON.parse(saved);
         parsed.forEach((r) => map.set(r.id, r));
       }
     } catch {}
     wantedRequests.forEach((r) => map.set(r.id, r));
+    // Live database rows from Supabase and Serverless API are authoritative
     dbWantedRequests.forEach((r) => {
-      const existing = map.get(r.id);
-      map.set(r.id, {
-        ...r,
-        status: existing?.status || r.status,
-      });
+      map.set(r.id, r);
     });
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime()
@@ -477,6 +516,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     deleteWantedRequest(id);
     setDbWantedRequests((prev) => prev.filter((r) => r.id !== id));
     try {
+      fetch(`/api/wanted-requests?id=${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
       await supabase.from('wanted_requests').delete().eq('id', id);
       await supabase.rpc('admin_delete_wanted_request', { p_request_id: id });
     } catch {}
@@ -601,13 +641,22 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       prev.map((r) => (r.id === req.id ? { ...r, status: 'open' } : r))
     );
     try {
-      const saved = safeLocalStorage.getItem('marketplace_bmsit_wanted_v4');
+      const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
       if (saved) {
         const list: WantedRequest[] = JSON.parse(saved);
         const updated = list.map((r) => (r.id === req.id ? { ...r, status: 'open' as const } : r));
-        safeLocalStorage.setItem('marketplace_bmsit_wanted_v4', JSON.stringify(updated));
+        safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
       }
     } catch {}
+
+    // Serverless backend update
+    fetch('/api/wanted-requests', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: req.id, status: 'approved' }),
+    }).catch(() => {});
+
+    // Supabase direct table update
     supabase
       .from('wanted_requests')
       .update({ status: 'approved' })
@@ -624,13 +673,22 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       prev.map((r) => (r.id === req.id ? { ...r, status: 'rejected' } : r))
     );
     try {
-      const saved = safeLocalStorage.getItem('marketplace_bmsit_wanted_v4');
+      const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
       if (saved) {
         const list: WantedRequest[] = JSON.parse(saved);
         const updated = list.map((r) => (r.id === req.id ? { ...r, status: 'rejected' as const } : r));
-        safeLocalStorage.setItem('marketplace_bmsit_wanted_v4', JSON.stringify(updated));
+        safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
       }
     } catch {}
+
+    // Serverless backend update
+    fetch('/api/wanted-requests', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: req.id, status: 'rejected', reason: finalReason }),
+    }).catch(() => {});
+
+    // Supabase direct table update
     supabase
       .from('wanted_requests')
       .update({ status: 'rejected' })
