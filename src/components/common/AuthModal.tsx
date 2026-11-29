@@ -16,6 +16,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { isItemPurged } from '../../utils/freshStart';
 import { parseUSN, BMSIT_BRANCH_MAP, USNParseResult } from '../../utils/usnParser';
 import { supabase, profileToStudent } from '../../lib/supabase';
 import { sendNewAccountAdminAlert } from '../../utils/emailAlerts';
@@ -224,7 +225,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         .or(`college_email.ilike.${cleanEmail},usn.ilike.${cleanUsn}`);
 
       if (existingProfiles && existingProfiles.length > 0) {
-        const usnMatch = existingProfiles.find(
+        const validProfiles = existingProfiles.filter((p) => !isItemPurged(p.id));
+        const usnMatch = validProfiles.find(
           (p) => p.usn?.trim().toUpperCase() === cleanUsn
         );
         if (usnMatch) {
@@ -234,7 +236,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           return;
         }
 
-        const emailMatch = existingProfiles.find(
+        const emailMatch = validProfiles.find(
           (p) => p.college_email?.trim().toLowerCase() === cleanEmail
         );
         if (emailMatch) {

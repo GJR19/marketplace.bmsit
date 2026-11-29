@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, safeLocalStorage, STORAGE_KEYS } from '../context/AppContext';
+import { isItemPurged, purgeLegacyStorage } from '../utils/freshStart';
 import { Product, Student, ProductCategory, ListingStatus, WantedRequest } from '../types';
 import { ConfirmModal } from '../components/common/ConfirmModal';
 import { UserAvatar } from '../components/common/UserAvatar';
@@ -257,7 +258,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         console.warn('RPC fetch note:', rpcErr);
       }
 
-      // Filter out deleted products from loadedProducts
+      // Filter out deleted and purged products from loadedProducts
       let deletedIds: string[] = [];
       try {
         const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
@@ -265,7 +266,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       } catch {}
 
       loadedProducts = loadedProducts.filter(
-        (p) => !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
+        (p) => !isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
       );
 
       // Also merge any products stored in safeLocalStorage
@@ -275,12 +276,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           const localProds: Product[] = JSON.parse(savedProd);
           const prodMap = new Map<string, Product>();
           localProds.forEach((p) => {
-            if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+            if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
               prodMap.set(p.id, p);
             }
           });
           loadedProducts.forEach((p) => {
-            if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+            if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
               const existing = prodMap.get(p.id);
               prodMap.set(p.id, {
                 ...p,
@@ -294,35 +295,47 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
       setDbProducts(loadedProducts);
 
-      // 2. Fetch live users from profiles table AND admin RPC
+      // 2. Fetch live users from Serverless API, profiles table AND admin RPC
       let loadedUsers: any[] = [];
       try {
-        const { data: profilesData } = await supabase.from('profiles').select('*');
-        if (profilesData && profilesData.length > 0) {
-          loadedUsers = profilesData;
+        const userRes = await fetch('/api/users');
+        if (userRes.ok) {
+          const userJson = await userRes.json();
+          if (userJson && Array.isArray(userJson.data)) {
+            loadedUsers = userJson.data;
+          }
         }
       } catch {}
 
-      try {
-        const { data: userData } = await supabase.rpc('admin_get_all_users');
-        if (userData && userData.length > 0) {
-          const userMap = new Map<string, any>();
-          loadedUsers.forEach((u) => userMap.set(u.id, u));
-          userData.forEach((u: any) => {
-            const existing = userMap.get(u.id) || {};
-            userMap.set(u.id, {
-              ...existing,
-              ...u,
-              avatar_url: u.avatar_url || existing.avatar_url || existing.avatar,
+      if (loadedUsers.length === 0) {
+        try {
+          const { data: profilesData } = await supabase.from('profiles').select('*');
+          if (profilesData && profilesData.length > 0) {
+            loadedUsers = profilesData;
+          }
+        } catch {}
+
+        try {
+          const { data: userData } = await supabase.rpc('admin_get_all_users');
+          if (userData && userData.length > 0) {
+            const userMap = new Map<string, any>();
+            loadedUsers.forEach((u) => userMap.set(u.id, u));
+            userData.forEach((u: any) => {
+              const existing = userMap.get(u.id) || {};
+              userMap.set(u.id, {
+                ...existing,
+                ...u,
+                avatar_url: u.avatar_url || existing.avatar_url || existing.avatar,
+              });
             });
-          });
-          loadedUsers = Array.from(userMap.values());
-        }
-      } catch {}
-
-      if (loadedUsers.length > 0) {
-        setDbUsers(loadedUsers);
+            loadedUsers = Array.from(userMap.values());
+          }
+        } catch {}
       }
+
+      // Strip any purged test accounts sitewide
+      loadedUsers = loadedUsers.filter((u) => !isItemPurged(u.id));
+      setDbUsers(loadedUsers);
 
       // 3. Fetch live wanted requests from Serverless API, Supabase table, AND admin RPC
       let loadedWanted: WantedRequest[] = [];
@@ -441,15 +454,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         if (savedWanted) {
           const localReqs: WantedRequest[] = JSON.parse(savedWanted);
           const wantedMap = new Map<string, WantedRequest>();
-          localReqs.forEach((r) => wantedMap.set(r.id, r));
-          loadedWanted.forEach((r) => wantedMap.set(r.id, r));
+          localReqs.forEach((r) => {
+            if (!isItemPurged(r.id, r.postedDate)) wantedMap.set(r.id, r);
+          });
+          loadedWanted.forEach((r) => {
+            if (!isItemPurged(r.id, r.postedDate)) wantedMap.set(r.id, r);
+          });
           loadedWanted = Array.from(wantedMap.values());
         }
       } catch {}
 
-      if (loadedWanted.length > 0) {
-        setDbWantedRequests(loadedWanted);
-      }
+      // Strip any purged wanted requests sitewide
+      loadedWanted = loadedWanted.filter((r) => !isItemPurged(r.id, r.postedDate));
+      setDbWantedRequests(loadedWanted);
     } catch (e) {
       console.warn('Error loading admin data:', e);
     } finally {
@@ -473,12 +490,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
     const map = new Map<string, Product>();
     products.forEach((p) => {
-      if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+      if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
         map.set(p.id, p);
       }
     });
     dbProducts.forEach((p) => {
-      if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+      if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
         const existing = map.get(p.id);
         map.set(p.id, {
           ...p,
@@ -495,13 +512,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
       if (saved) {
         const parsed: WantedRequest[] = JSON.parse(saved);
-        parsed.forEach((r) => map.set(r.id, r));
+        parsed.forEach((r) => {
+          if (!isItemPurged(r.id, r.postedDate)) map.set(r.id, r);
+        });
       }
     } catch {}
-    wantedRequests.forEach((r) => map.set(r.id, r));
+    wantedRequests.forEach((r) => {
+      if (!isItemPurged(r.id, r.postedDate)) map.set(r.id, r);
+    });
     // Live database rows from Supabase and Serverless API are authoritative
     dbWantedRequests.forEach((r) => {
-      map.set(r.id, r);
+      if (!isItemPurged(r.id, r.postedDate)) map.set(r.id, r);
     });
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime()
@@ -510,33 +531,35 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   const currentStudents: Student[] = useMemo(() => {
     const list = dbUsers.length > 0 ? dbUsers : students;
-    return list.map((u: any) => {
-      const localMatch = students.find((s) => s.id === u.id || (u.usn && s.usn === u.usn));
-      const isSelf = currentUser && (currentUser.id === u.id || (u.usn && currentUser.usn === u.usn));
-      const resolvedAvatar =
-        (isSelf && currentUser.avatar && !currentUser.avatar.includes('api.dicebear.com'))
-          ? currentUser.avatar
-          : (u.avatar_url && !u.avatar_url.includes('api.dicebear.com'))
-          ? u.avatar_url
-          : (localMatch?.avatar && !localMatch.avatar.includes('api.dicebear.com'))
-          ? localMatch.avatar
-          : u.avatar_url || u.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${u.usn || u.id}`;
+    return list
+      .filter((u: any) => !isItemPurged(u.id))
+      .map((u: any) => {
+        const localMatch = students.find((s) => s.id === u.id || (u.usn && s.usn === u.usn));
+        const isSelf = currentUser && (currentUser.id === u.id || (u.usn && currentUser.usn === u.usn));
+        const resolvedAvatar =
+          (isSelf && currentUser.avatar && !currentUser.avatar.includes('api.dicebear.com'))
+            ? currentUser.avatar
+            : (u.avatar_url && !u.avatar_url.includes('api.dicebear.com'))
+            ? u.avatar_url
+            : (localMatch?.avatar && !localMatch.avatar.includes('api.dicebear.com'))
+            ? localMatch.avatar
+            : u.avatar_url || u.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${u.usn || u.id}`;
 
-      return {
-        id: u.id,
-        name: u.full_name || u.name || localMatch?.name || 'Student',
-        email: u.college_email || u.email || localMatch?.email || '',
-        usn: u.usn || localMatch?.usn || '',
-        branch: u.branch || localMatch?.branch || 'Engineering',
-        admissionYear: Number(u.admission_year || u.admissionYear || localMatch?.admissionYear) || 2024,
-        currentYear: u.current_year || u.currentYear || localMatch?.currentYear || 'Student',
-        avatar: resolvedAvatar,
-        role: (u.role === 'admin' ? 'admin' : 'student') as 'student' | 'admin',
-        verified: Boolean(u.is_verified ?? localMatch?.verified ?? true),
-        status: (u.is_suspended || u.status === 'suspended' ? 'suspended' : 'active') as 'suspended' | 'active',
-        phone: u.phone || localMatch?.phone || '',
-      };
-    });
+        return {
+          id: u.id,
+          name: u.full_name || u.name || localMatch?.name || 'Student',
+          email: u.college_email || u.email || localMatch?.email || '',
+          usn: u.usn || localMatch?.usn || '',
+          branch: u.branch || localMatch?.branch || 'Engineering',
+          admissionYear: Number(u.admission_year || u.admissionYear || localMatch?.admissionYear) || 2024,
+          currentYear: u.current_year || u.currentYear || localMatch?.currentYear || 'Student',
+          avatar: resolvedAvatar,
+          role: (u.role === 'admin' ? 'admin' : 'student') as 'student' | 'admin',
+          verified: Boolean(u.is_verified ?? localMatch?.verified ?? true),
+          status: (u.is_suspended || u.status === 'suspended' ? 'suspended' : 'active') as 'suspended' | 'active',
+          phone: u.phone || localMatch?.phone || '',
+        };
+      });
   }, [dbUsers, students, currentUser]);
 
   const handleDeleteProduct = async (id: string) => {
@@ -587,6 +610,25 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       await supabase.rpc('admin_delete_wanted_request', { p_request_id: id });
     } catch {}
     pushToast('Wanted request removed by admin.', 'info');
+  };
+
+  const handlePurgeAllData = async () => {
+    if (
+      !window.confirm(
+        'Are you sure you want to purge all listings, wanted requests, and student accounts? This will wipe the site clean for a 100% fresh start.'
+      )
+    ) {
+      return;
+    }
+    setDbProducts([]);
+    setDbWantedRequests([]);
+    setDbUsers([]);
+    resetDemoData();
+    try {
+      await fetch('/api/products?id=all', { method: 'DELETE' });
+      await fetch('/api/wanted-requests?id=all', { method: 'DELETE' });
+    } catch {}
+    pushToast('All data purged. Site is ready for a 100% fresh start!', 'success');
   };
 
   // Statistics
@@ -883,6 +925,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           >
             <RotateCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             <span>{refreshing ? 'Refreshing...' : 'Refresh Live Data'}</span>
+          </button>
+          <button
+            onClick={handlePurgeAllData}
+            className="px-4 py-2.5 rounded-xl border-2 border-[#1C1C1C] bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs shadow-[2px_2px_0px_#1C1C1C] transition flex items-center gap-1.5 cursor-pointer"
+            title="Purge all listings, wanted requests, and student accounts for a fresh start"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-700" />
+            <span>Fresh Start</span>
           </button>
           <button
             onClick={handleAdminLogout}

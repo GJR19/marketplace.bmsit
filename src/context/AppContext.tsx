@@ -2,6 +2,12 @@ import React, { createContext, useContext, useState, useEffect, useMemo, useRef 
 import confetti from 'canvas-confetti';
 import { supabase, profileToStudent } from '../lib/supabase';
 import {
+  isItemPurged,
+  purgeLegacyStorage,
+  LEGACY_PURGED_USER_IDS,
+  LEGACY_PURGED_PRODUCT_IDS,
+} from '../utils/freshStart';
+import {
   Product,
   Student,
   WantedRequest,
@@ -127,18 +133,21 @@ interface AppContextType {
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes of user inactivity
 
+// Automatically purge legacy version keys on initial load
+purgeLegacyStorage();
+
 export const STORAGE_KEYS = {
-  PRODUCTS: 'marketplace_bmsit_products_v4',
-  DELETED_PRODUCTS: 'marketplace_bmsit_deleted_products_v4',
-  STUDENTS: 'marketplace_bmsit_students_v4',
-  CURRENT_USER: 'marketplace_bmsit_current_user_v4',
-  WISHLIST: 'marketplace_bmsit_wishlist_v4',
-  WANTED: 'marketplace_bmsit_wanted_v4',
-  CHATS: 'marketplace_bmsit_chats_v4',
-  NOTIFICATIONS: 'marketplace_bmsit_notifs_v4',
-  REPORTS: 'marketplace_bmsit_reports_v4',
-  LOGS: 'marketplace_bmsit_logs_v4',
-  LAST_ACTIVITY: 'marketplace_bmsit_last_activity_v4',
+  PRODUCTS: 'marketplace_bmsit_products_v5',
+  DELETED_PRODUCTS: 'marketplace_bmsit_deleted_products_v5',
+  STUDENTS: 'marketplace_bmsit_students_v5',
+  CURRENT_USER: 'marketplace_bmsit_current_user_v5',
+  WISHLIST: 'marketplace_bmsit_wishlist_v5',
+  WANTED: 'marketplace_bmsit_wanted_v5',
+  CHATS: 'marketplace_bmsit_chats_v5',
+  NOTIFICATIONS: 'marketplace_bmsit_notifs_v5',
+  REPORTS: 'marketplace_bmsit_reports_v5',
+  LOGS: 'marketplace_bmsit_logs_v5',
+  LAST_ACTIVITY: 'marketplace_bmsit_last_activity_v5',
 };
 
 export const safeLocalStorage = {
@@ -173,7 +182,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [products, setProducts] = useState<Product[]>(() => {
     try {
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.PRODUCTS);
-      return saved ? JSON.parse(saved) : [];
+      if (saved) {
+        const parsed: Product[] = JSON.parse(saved);
+        return parsed.filter((p) => !isItemPurged(p.id, p.postedDate));
+      }
+      return [];
     } catch {
       return [];
     }
@@ -182,7 +195,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [students, setStudents] = useState<Student[]>(() => {
     try {
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.STUDENTS);
-      return saved ? JSON.parse(saved) : [];
+      if (saved) {
+        const parsed: Student[] = JSON.parse(saved);
+        return parsed.filter((s) => !isItemPurged(s.id));
+      }
+      return [];
     } catch {
       return [];
     }
@@ -193,7 +210,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (parsed && parsed.id && parsed.id !== 'guest') {
+        if (parsed && parsed.id && parsed.id !== 'guest' && !isItemPurged(parsed.id)) {
           return parsed;
         }
       } catch {}
@@ -217,7 +234,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [wantedRequests, setWantedRequests] = useState<WantedRequest[]>(() => {
     try {
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
-      return saved ? JSON.parse(saved) : [];
+      if (saved) {
+        const parsed: WantedRequest[] = JSON.parse(saved);
+        return parsed.filter((r) => !isItemPurged(r.id, r.postedDate));
+      }
+      return [];
     } catch {
       return [];
     }
@@ -301,6 +322,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user) {
+        if (isItemPurged(session.user.id)) {
+          supabase.auth.signOut();
+          safeLocalStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+          setCurrentUserState(GUEST_STUDENT);
+          return;
+        }
+
         supabase
           .from('profiles')
           .select('*')
@@ -321,12 +349,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
       } else {
         // If there is no active Supabase session in browser, clear stale ghost session
-        const saved = localStorage.getItem(STORAGE_KEYS.CURRENT_USER);
+        const saved = safeLocalStorage.getItem(STORAGE_KEYS.CURRENT_USER);
         if (saved) {
           try {
             const parsed = JSON.parse(saved);
             if (parsed && parsed.id && parsed.id !== 'guest') {
-              localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+              safeLocalStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
               setCurrentUserState(GUEST_STUDENT);
             }
           } catch {}
@@ -338,6 +366,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (event === 'SIGNED_IN' && session?.user) {
+        if (isItemPurged(session.user.id)) {
+          await supabase.auth.signOut();
+          safeLocalStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+          setCurrentUserState(GUEST_STUDENT);
+          return;
+        }
+
         const { data: profile } = await supabase
           .from('profiles')
           .select('*')
@@ -366,103 +401,143 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Supabase Live Products Hydration
+  // Supabase & Serverless Live Products Hydration
   const loadLiveProducts = async () => {
     try {
-      const { data, error } = await supabase
-        .from('products')
-        .select(`
-          id,
-          title,
-          category,
-          description,
-          price,
-          original_price,
-          condition,
-          images,
-          location,
-          meet_preferences,
-          status,
-          rejection_reason,
-          created_at,
-          updated_at,
-          seller_id,
-          seller:profiles!seller_id (
-            full_name,
-            college_email,
-            usn,
-            branch,
-            admission_year,
-            current_year,
-            avatar_url,
-            phone
-          )
-        `)
-        .order('created_at', { ascending: false });
+      let live: Product[] = [];
 
-      if (!error && data) {
-        const live: Product[] = data.map((row: any) => ({
-          id: row.id,
-          title: row.title,
-          category: row.category,
-          description: row.description,
-          price: Number(row.price),
-          originalPrice: row.original_price ? Number(row.original_price) : undefined,
-          condition: row.condition,
-          images: Array.isArray(row.images) ? row.images : [],
-          sellerId: row.seller_id,
-          sellerName: row.seller?.full_name || 'BMSIT Student',
-          sellerUSN: row.seller?.usn || '1BY24XX000',
-          sellerBranch: row.seller?.branch || 'Engineering',
-          sellerAdmissionYear: Number(row.seller?.admission_year) || 2024,
-          sellerCurrentYear: row.seller?.current_year || '1st Year',
-          sellerAvatar:
-            row.seller?.avatar_url ||
-            `https://api.dicebear.com/7.x/bottts/svg?seed=${row.seller?.usn || row.seller_id}`,
-          status: row.status === 'pending' ? 'pending_approval' : row.status,
-          handoverLocation: row.location || 'Campus Main Gate',
-          contactPreference: row.meet_preferences || 'In-app Chat',
-          postedDate: row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
-          updatedDate: row.updated_at ? row.updated_at.split('T')[0] : new Date().toISOString().split('T')[0],
-          rejectionReason: row.rejection_reason || undefined,
-        }));
+      // 1. Try serverless backend API first (/api/products)
+      try {
+        const apiRes = await fetch('/api/products');
+        if (apiRes.ok) {
+          const apiJson = await apiRes.json();
+          if (apiJson && Array.isArray(apiJson.data)) {
+            live = apiJson.data.map((row: any) => ({
+              id: row.id,
+              title: row.title,
+              category: row.category,
+              description: row.description,
+              price: Number(row.price),
+              originalPrice: row.original_price ? Number(row.original_price) : undefined,
+              condition: row.condition,
+              images: Array.isArray(row.images) ? row.images : [],
+              sellerId: row.seller_id,
+              sellerName: row.seller_name || row.seller?.full_name || 'BMSIT Student',
+              sellerUSN: row.seller_usn || row.seller?.usn || '1BY24XX000',
+              sellerBranch: row.seller_branch || row.seller?.branch || 'Engineering',
+              sellerAdmissionYear: Number(row.seller_admission_year || row.seller?.admission_year) || 2024,
+              sellerCurrentYear: row.seller_current_year || row.seller?.current_year || 'Student',
+              sellerAvatar: '',
+              status: row.status === 'pending' ? 'pending_approval' : row.status,
+              handoverLocation: row.location || 'Campus Main Gate',
+              contactPreference: row.meet_preferences || 'In-app Chat',
+              postedDate: row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+              updatedDate: row.updated_at ? row.updated_at.split('T')[0] : new Date().toISOString().split('T')[0],
+              rejectionReason: row.rejection_reason || undefined,
+            }));
+          }
+        }
+      } catch {}
 
-        let deletedIds: string[] = [];
-        try {
-          const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
-          if (raw) deletedIds = JSON.parse(raw);
-        } catch {}
+      // 2. Fallback to Supabase direct query if API didn't return rows
+      if (live.length === 0) {
+        const { data, error } = await supabase
+          .from('products')
+          .select(`
+            id,
+            title,
+            category,
+            description,
+            price,
+            original_price,
+            condition,
+            images,
+            location,
+            meet_preferences,
+            status,
+            rejection_reason,
+            created_at,
+            updated_at,
+            seller_id,
+            seller:profiles!seller_id (
+              full_name,
+              college_email,
+              usn,
+              branch,
+              admission_year,
+              current_year,
+              avatar_url,
+              phone
+            )
+          `)
+          .order('created_at', { ascending: false });
 
-        setProducts((prev) => {
-          const map = new Map<string, Product>();
-          prev.forEach((p) => {
-            if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
-              map.set(p.id, p);
-            }
-          });
-          live.forEach((p) => {
-            if (deletedIds.includes(p.id) || (p.status as any) === 'removed') {
-              return;
-            }
-            const local = map.get(p.id);
-            // If local was already approved or rejected in this session, keep status if DB is still pending
-            if (
-              local &&
-              (local.status === 'approved' || local.status === 'rejected') &&
-              p.status === 'pending_approval'
-            ) {
-              map.set(p.id, { ...p, status: local.status });
-            } else {
-              map.set(p.id, p);
-            }
-          });
-          const merged = Array.from(map.values());
-          safeLocalStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(merged));
-          return merged;
-        });
+        if (!error && data) {
+          live = data.map((row: any) => ({
+            id: row.id,
+            title: row.title,
+            category: row.category,
+            description: row.description,
+            price: Number(row.price),
+            originalPrice: row.original_price ? Number(row.original_price) : undefined,
+            condition: row.condition,
+            images: Array.isArray(row.images) ? row.images : [],
+            sellerId: row.seller_id,
+            sellerName: row.seller?.full_name || 'BMSIT Student',
+            sellerUSN: row.seller?.usn || '1BY24XX000',
+            sellerBranch: row.seller?.branch || 'Engineering',
+            sellerAdmissionYear: Number(row.seller?.admission_year) || 2024,
+            sellerCurrentYear: row.seller?.current_year || '1st Year',
+            sellerAvatar: '',
+            status: row.status === 'pending' ? 'pending_approval' : row.status,
+            handoverLocation: row.location || 'Campus Main Gate',
+            contactPreference: row.meet_preferences || 'In-app Chat',
+            postedDate: row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+            updatedDate: row.updated_at ? row.updated_at.split('T')[0] : new Date().toISOString().split('T')[0],
+            rejectionReason: row.rejection_reason || undefined,
+          }));
+        }
       }
+
+      let deletedIds: string[] = [];
+      try {
+        const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
+        if (raw) deletedIds = JSON.parse(raw);
+      } catch {}
+
+      // Strip any purged products sitewide
+      live = live.filter(
+        (p) => !isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
+      );
+
+      setProducts((prev) => {
+        const map = new Map<string, Product>();
+        prev.forEach((p) => {
+          if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+            map.set(p.id, p);
+          }
+        });
+        live.forEach((p) => {
+          if (isItemPurged(p.id, p.postedDate) || deletedIds.includes(p.id) || (p.status as any) === 'removed') {
+            return;
+          }
+          const local = map.get(p.id);
+          if (
+            local &&
+            (local.status === 'approved' || local.status === 'rejected') &&
+            p.status === 'pending_approval'
+          ) {
+            map.set(p.id, { ...p, status: local.status });
+          } else {
+            map.set(p.id, p);
+          }
+        });
+        const merged = Array.from(map.values());
+        safeLocalStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(merged));
+        return merged;
+      });
     } catch (err) {
-      console.warn('Failed to fetch products from Supabase:', err);
+      console.warn('Failed to fetch products:', err);
     }
   };
 
@@ -538,13 +613,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             responses: [],
             postedDate: row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
           };
-        });
+        }).filter((r) => !isItemPurged(r.id, r.postedDate));
 
         setWantedRequests((prev) => {
           const map = new Map<string, WantedRequest>();
-          // Cloud rows take precedence to ensure cross-device consistency
-          prev.forEach((r) => map.set(r.id, r));
-          liveReqs.forEach((r) => map.set(r.id, r));
+          prev.forEach((r) => {
+            if (!isItemPurged(r.id, r.postedDate)) {
+              map.set(r.id, r);
+            }
+          });
+          liveReqs.forEach((r) => {
+            if (!isItemPurged(r.id, r.postedDate)) {
+              map.set(r.id, r);
+            }
+          });
           const merged = Array.from(map.values()).sort(
             (a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime()
           );
@@ -589,11 +671,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const { data, error } = await supabase.from('profiles').select('*');
       if (!error && data) {
-        const liveStudents = data.map((p: any) => profileToStudent(p));
+        const liveStudents = data
+          .map((p: any) => profileToStudent(p))
+          .filter((s: Student) => !isItemPurged(s.id));
+
         setStudents((prev) => {
           const map = new Map<string, Student>();
-          prev.forEach((s) => map.set(s.id, s));
+          prev.forEach((s) => {
+            if (!isItemPurged(s.id)) {
+              map.set(s.id, s);
+            }
+          });
           liveStudents.forEach((s) => {
+            if (isItemPurged(s.id)) return;
             const existing = map.get(s.id);
             // If existing had a custom avatar and new row doesn't, keep existing custom avatar!
             if (
@@ -2349,9 +2439,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Reset / Clear Local Data
+  // Reset / Clear Local Data and Start Fresh
   const resetDemoData = () => {
+    purgeLegacyStorage();
     Object.values(STORAGE_KEYS).forEach((k) => safeLocalStorage.removeItem(k));
+    supabase.auth.signOut().catch(() => {});
     setProducts([]);
     setStudents([]);
     setCurrentUserState(GUEST_STUDENT);
@@ -2363,7 +2455,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications([]);
     setReports([]);
     setAdminLogs([]);
-    pushToast('Cleared local cached data.', 'info');
+    try {
+      fetch('/api/products?id=all', { method: 'DELETE' }).catch(() => {});
+      fetch('/api/wanted-requests?id=all', { method: 'DELETE' }).catch(() => {});
+    } catch {}
+    pushToast('All listings, requests, and accounts wiped clean. Starting completely fresh!', 'success');
   };
 
   return (

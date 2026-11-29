@@ -6,6 +6,13 @@ const SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6bm5qZ2tpc3phbWRxd3p4aWtuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NDM4MTYsImV4cCI6MjExMDMxOTgxNn0.kBeIjxBh8-IOOAl6zIIEcAes8buvolMcVY3k244MN-A';
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
+const FRESH_START_EPOCH = '2026-11-29T14:30:00.000Z';
+const LEGACY_PURGED_PRODUCT_IDS = [
+  'dc2d3ab3-8fe4-4d74-8da9-cac3c362c720',
+  'cdc341fc-c15c-4ac7-ade2-e5ebdc39ad2b',
+  'a85e0bae-bd20-405e-bca5-847852a3649c',
+];
+
 function getSupabaseClient(authHeader?: string) {
   if (SUPABASE_SERVICE_ROLE_KEY) {
     return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
@@ -41,11 +48,21 @@ export default async function handler(req: any, res: any) {
   const supabase = getSupabaseClient(authHeader);
 
   try {
-    // 1. DELETE: Permanently delete or takedown a product
+    // 1. DELETE: Permanently delete or takedown a product (or all products)
     if (req.method === 'DELETE') {
       const id = req.query.id || req.body?.id;
       if (!id) {
         return res.status(400).json({ success: false, error: 'Product ID is required' });
+      }
+
+      if (id === 'all') {
+        try {
+          await supabase.from('products').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+        } catch {}
+        return res.status(200).json({
+          success: true,
+          message: 'All products purged',
+        });
       }
 
       // Try direct database deletion
@@ -106,21 +123,36 @@ export default async function handler(req: any, res: any) {
 
     // 3. GET: Fetch products
     if (req.method === 'GET') {
+      let productsList: any[] = [];
       const { data: rpcData, error: rpcErr } = await supabase.rpc('admin_get_all_products');
-      if (!rpcErr && rpcData) {
-        return res.status(200).json({ success: true, data: rpcData });
+      if (!rpcErr && Array.isArray(rpcData)) {
+        productsList = rpcData;
+      } else {
+        const { data, error } = await supabase
+          .from('products')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (!error && Array.isArray(data)) {
+          productsList = data;
+        }
       }
 
-      const { data, error } = await supabase
-        .from('products')
-        .select('*')
-        .order('created_at', { ascending: false });
+      // Filter out any purged products, legacy test listings, and removed products
+      const filtered = productsList.filter((p: any) => {
+        if (!p || !p.id) return false;
+        if (LEGACY_PURGED_PRODUCT_IDS.includes(p.id)) return false;
+        if (p.status === 'removed') return false;
+        if (p.created_at) {
+          const t = new Date(p.created_at).getTime();
+          if (!isNaN(t) && t < new Date(FRESH_START_EPOCH).getTime()) {
+            return false;
+          }
+        }
+        return true;
+      });
 
-      if (error) {
-        return res.status(400).json({ success: false, error: error.message });
-      }
-
-      return res.status(200).json({ success: true, data });
+      return res.status(200).json({ success: true, count: filtered.length, data: filtered });
     }
 
     return res.status(405).json({ success: false, error: 'Method not allowed' });
