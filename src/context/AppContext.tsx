@@ -129,6 +129,7 @@ const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes of user inactivity
 
 export const STORAGE_KEYS = {
   PRODUCTS: 'marketplace_bmsit_products_v4',
+  DELETED_PRODUCTS: 'marketplace_bmsit_deleted_products_v4',
   STUDENTS: 'marketplace_bmsit_students_v4',
   CURRENT_USER: 'marketplace_bmsit_current_user_v4',
   WISHLIST: 'marketplace_bmsit_wishlist_v4',
@@ -426,10 +427,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           rejectionReason: row.rejection_reason || undefined,
         }));
 
+        let deletedIds: string[] = [];
+        try {
+          const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
+          if (raw) deletedIds = JSON.parse(raw);
+        } catch {}
+
         setProducts((prev) => {
           const map = new Map<string, Product>();
-          prev.forEach((p) => map.set(p.id, p));
+          prev.forEach((p) => {
+            if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+              map.set(p.id, p);
+            }
+          });
           live.forEach((p) => {
+            if (deletedIds.includes(p.id) || (p.status as any) === 'removed') {
+              return;
+            }
             const local = map.get(p.id);
             // If local was already approved or rejected in this session, keep status if DB is still pending
             if (
@@ -953,20 +967,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteProduct = (id: string) => {
     const target = products.find((p) => p.id === id);
-    setProducts((prev) => prev.filter((p) => p.id !== id));
 
-    // Sync deletion to Supabase products table
+    // 1. Immediately remove from local state and update local storage
+    setProducts((prev) => {
+      const updated = prev.filter((p) => p.id !== id);
+      safeLocalStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(updated));
+      return updated;
+    });
+
+    // 2. Persist to deleted products registry
+    try {
+      const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
+      const list: string[] = raw ? JSON.parse(raw) : [];
+      if (!list.includes(id)) {
+        list.push(id);
+        safeLocalStorage.setItem(STORAGE_KEYS.DELETED_PRODUCTS, JSON.stringify(list));
+      }
+    } catch {}
+
+    // 3. Dispatch deletion to serverless API
+    fetch(`/api/products?id=${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+
+    // 4. Sync deletion to Supabase products table + Security Definer rejection RPC
     if (isUUID(id)) {
+      supabase.from('products').delete().eq('id', id).then(() => {});
       supabase
-        .from('products')
-        .delete()
-        .eq('id', id)
-        .then(({ error }) => {
-          if (error) {
-            console.warn('Direct delete failed, falling back to soft remove:', error.message);
-            supabase.from('products').update({ status: 'removed' }).eq('id', id);
-          }
-        });
+        .rpc('admin_reject_product', {
+          p_product_id: id,
+          p_reason: 'Listing removed by user or moderator',
+        })
+        .then(() => {});
     }
 
     pushToast(`"${target?.title || 'Listing'}" deleted.`, 'info');

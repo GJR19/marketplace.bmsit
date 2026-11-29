@@ -257,27 +257,42 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         console.warn('RPC fetch note:', rpcErr);
       }
 
+      // Filter out deleted products from loadedProducts
+      let deletedIds: string[] = [];
+      try {
+        const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
+        if (raw) deletedIds = JSON.parse(raw);
+      } catch {}
+
+      loadedProducts = loadedProducts.filter(
+        (p) => !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
+      );
+
       // Also merge any products stored in safeLocalStorage
       try {
-        const savedProd = safeLocalStorage.getItem('marketplace_bmsit_products_v4');
+        const savedProd = safeLocalStorage.getItem(STORAGE_KEYS.PRODUCTS);
         if (savedProd) {
           const localProds: Product[] = JSON.parse(savedProd);
           const prodMap = new Map<string, Product>();
-          localProds.forEach((p) => prodMap.set(p.id, p));
+          localProds.forEach((p) => {
+            if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+              prodMap.set(p.id, p);
+            }
+          });
           loadedProducts.forEach((p) => {
-            const existing = prodMap.get(p.id);
-            prodMap.set(p.id, {
-              ...p,
-              originalPrice: p.originalPrice ?? existing?.originalPrice,
-            });
+            if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+              const existing = prodMap.get(p.id);
+              prodMap.set(p.id, {
+                ...p,
+                originalPrice: p.originalPrice ?? existing?.originalPrice,
+              });
+            }
           });
           loadedProducts = Array.from(prodMap.values());
         }
       } catch {}
 
-      if (loadedProducts.length > 0) {
-        setDbProducts(loadedProducts);
-      }
+      setDbProducts(loadedProducts);
 
       // 2. Fetch live users from profiles table AND admin RPC
       let loadedUsers: any[] = [];
@@ -450,14 +465,26 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   // Combined Live & Fallback Collections - merges DB and AppContext state seamlessly, preserving originalPrice
   const currentProducts = useMemo(() => {
+    let deletedIds: string[] = [];
+    try {
+      const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
+      if (raw) deletedIds = JSON.parse(raw);
+    } catch {}
+
     const map = new Map<string, Product>();
-    products.forEach((p) => map.set(p.id, p));
+    products.forEach((p) => {
+      if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+        map.set(p.id, p);
+      }
+    });
     dbProducts.forEach((p) => {
-      const existing = map.get(p.id);
-      map.set(p.id, {
-        ...p,
-        originalPrice: p.originalPrice ?? existing?.originalPrice,
-      });
+      if (!deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+        const existing = map.get(p.id);
+        map.set(p.id, {
+          ...p,
+          originalPrice: p.originalPrice ?? existing?.originalPrice,
+        });
+      }
     });
     return Array.from(map.values());
   }, [dbProducts, products]);
@@ -511,6 +538,45 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       };
     });
   }, [dbUsers, students, currentUser]);
+
+  const handleDeleteProduct = async (id: string) => {
+    const target = currentProducts.find((p) => p.id === id);
+
+    // 1. Immediately remove from local state so it disappears instantly from the screen
+    setDbProducts((prev) => prev.filter((p) => p.id !== id));
+    deleteProduct(id);
+
+    // 2. Persist to deleted products registry in local storage
+    try {
+      const raw = safeLocalStorage.getItem(STORAGE_KEYS.DELETED_PRODUCTS);
+      const list: string[] = raw ? JSON.parse(raw) : [];
+      if (!list.includes(id)) {
+        list.push(id);
+        safeLocalStorage.setItem(STORAGE_KEYS.DELETED_PRODUCTS, JSON.stringify(list));
+      }
+      const savedProds = safeLocalStorage.getItem(STORAGE_KEYS.PRODUCTS);
+      if (savedProds) {
+        const parsed: Product[] = JSON.parse(savedProds);
+        safeLocalStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(parsed.filter((p) => p.id !== id)));
+      }
+    } catch {}
+
+    // 3. Dispatch to serverless backend API
+    fetch(`/api/products?id=${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+
+    // 4. Dispatch direct Supabase delete + security definer rejection RPC
+    try {
+      await supabase.from('products').delete().eq('id', id);
+    } catch {}
+    try {
+      await supabase.rpc('admin_reject_product', {
+        p_product_id: id,
+        p_reason: 'Permanently removed by administrator',
+      });
+    } catch {}
+
+    pushToast(`"${target?.title || 'Listing'}" permanently deleted.`, 'info');
+  };
 
   const handleDeleteWanted = async (id: string) => {
     deleteWantedRequest(id);
@@ -1077,9 +1143,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       )}
 
                       <button
-                        onClick={() => deleteProduct(p.id)}
-                        className="p-1.5 rounded-lg border border-[#1C1C1C] text-[#E1467A] hover:bg-[#FDF2F4]"
-                        title="Takedown listing"
+                        onClick={() => handleDeleteProduct(p.id)}
+                        className="p-1.5 rounded-lg border border-[#1C1C1C] text-[#E1467A] hover:bg-[#FDF2F4] transition cursor-pointer"
+                        title="Permanently delete listing"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
