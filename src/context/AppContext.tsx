@@ -4,7 +4,6 @@ import { supabase, profileToStudent } from '../lib/supabase';
 import {
   isItemPurged,
   purgeLegacyStorage,
-  LEGACY_PURGED_USER_IDS,
   LEGACY_PURGED_PRODUCT_IDS,
 } from '../utils/freshStart';
 import {
@@ -184,7 +183,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.PRODUCTS);
       if (saved) {
         const parsed: Product[] = JSON.parse(saved);
-        return parsed.filter((p) => !isItemPurged(p.id, p.postedDate));
+        return parsed.filter((p) => !isItemPurged(p.id));
       }
       return [];
     } catch {
@@ -197,7 +196,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.STUDENTS);
       if (saved) {
         const parsed: Student[] = JSON.parse(saved);
-        return parsed.filter((s) => !isItemPurged(s.id));
+        return parsed;
       }
       return [];
     } catch {
@@ -210,7 +209,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (parsed && parsed.id && parsed.id !== 'guest' && !isItemPurged(parsed.id)) {
+        if (parsed && parsed.id && parsed.id !== 'guest') {
           return parsed;
         }
       } catch {}
@@ -236,7 +235,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
       if (saved) {
         const parsed: WantedRequest[] = JSON.parse(saved);
-        return parsed.filter((r) => !isItemPurged(r.id, r.postedDate));
+        return parsed.filter((r) => (r.status as any) !== 'removed');
       }
       return [];
     } catch {
@@ -322,13 +321,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user) {
-        if (isItemPurged(session.user.id)) {
-          supabase.auth.signOut();
-          safeLocalStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
-          setCurrentUserState(GUEST_STUDENT);
-          return;
-        }
-
         supabase
           .from('profiles')
           .select('*')
@@ -366,13 +358,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (event === 'SIGNED_IN' && session?.user) {
-        if (isItemPurged(session.user.id)) {
-          await supabase.auth.signOut();
-          safeLocalStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
-          setCurrentUserState(GUEST_STUDENT);
-          return;
-        }
-
         const { data: profile } = await supabase
           .from('profiles')
           .select('*')
@@ -507,18 +492,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // Strip any purged products sitewide
       live = live.filter(
-        (p) => !isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
+        (p) => !isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
       );
 
       setProducts((prev) => {
         const map = new Map<string, Product>();
         prev.forEach((p) => {
-          if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+          if (!isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
             map.set(p.id, p);
           }
         });
         live.forEach((p) => {
-          if (isItemPurged(p.id, p.postedDate) || deletedIds.includes(p.id) || (p.status as any) === 'removed') {
+          if (isItemPurged(p.id) || deletedIds.includes(p.id) || (p.status as any) === 'removed') {
             return;
           }
           const local = map.get(p.id);
@@ -613,17 +598,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             responses: [],
             postedDate: row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
           };
-        }).filter((r) => !isItemPurged(r.id, r.postedDate));
+        }).filter((r) => (r.status as any) !== 'removed');
 
         setWantedRequests((prev) => {
           const map = new Map<string, WantedRequest>();
           prev.forEach((r) => {
-            if (!isItemPurged(r.id, r.postedDate)) {
+            if ((r.status as any) !== 'removed') {
               map.set(r.id, r);
             }
           });
           liveReqs.forEach((r) => {
-            if (!isItemPurged(r.id, r.postedDate)) {
+            if ((r.status as any) !== 'removed') {
               map.set(r.id, r);
             }
           });
@@ -672,18 +657,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const { data, error } = await supabase.from('profiles').select('*');
       if (!error && data) {
         const liveStudents = data
-          .map((p: any) => profileToStudent(p))
-          .filter((s: Student) => !isItemPurged(s.id));
+          .map((p: any) => profileToStudent(p));
 
         setStudents((prev) => {
           const map = new Map<string, Student>();
           prev.forEach((s) => {
-            if (!isItemPurged(s.id)) {
-              map.set(s.id, s);
-            }
+            map.set(s.id, s);
           });
           liveStudents.forEach((s) => {
-            if (isItemPurged(s.id)) return;
             const existing = map.get(s.id);
             // If existing had a custom avatar and new row doesn't, keep existing custom avatar!
             if (

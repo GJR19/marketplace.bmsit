@@ -6,7 +6,6 @@ const SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6bm5qZ2tpc3phbWRxd3p4aWtuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NDM4MTYsImV4cCI6MjExMDMxOTgxNn0.kBeIjxBh8-IOOAl6zIIEcAes8buvolMcVY3k244MN-A';
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-const FRESH_START_EPOCH = '2026-11-29T14:30:00.000Z';
 const LEGACY_PURGED_PRODUCT_IDS = [
   'dc2d3ab3-8fe4-4d74-8da9-cac3c362c720',
   'cdc341fc-c15c-4ac7-ade2-e5ebdc39ad2b',
@@ -138,17 +137,11 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      // Filter out any purged products, legacy test listings, and removed products
+      // Filter out only the legacy test listings and removed products
       const filtered = productsList.filter((p: any) => {
         if (!p || !p.id) return false;
         if (LEGACY_PURGED_PRODUCT_IDS.includes(p.id)) return false;
         if (p.status === 'removed') return false;
-        if (p.created_at) {
-          const t = new Date(p.created_at).getTime();
-          if (!isNaN(t) && t < new Date(FRESH_START_EPOCH).getTime()) {
-            return false;
-          }
-        }
         return true;
       });
 

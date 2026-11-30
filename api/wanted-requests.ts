@@ -6,8 +6,6 @@ const SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6bm5qZ2tpc3phbWRxd3p4aWtuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NDM4MTYsImV4cCI6MjExMDMxOTgxNn0.kBeIjxBh8-IOOAl6zIIEcAes8buvolMcVY3k244MN-A';
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-const FRESH_START_EPOCH = '2026-11-29T14:30:00.000Z';
-
 // Get appropriate Supabase client
 function getSupabaseClient(authHeader?: string) {
   // If service role key is present in environment, use it to bypass all RLS policies
@@ -92,16 +90,10 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      // Filter out any wanted requests from before fresh start epoch or marked removed
+      // Filter out any wanted requests marked removed
       requests = requests.filter((r: any) => {
         if (!r || !r.id) return false;
         if (r.status === 'removed') return false;
-        if (r.created_at) {
-          const t = new Date(r.created_at).getTime();
-          if (!isNaN(t) && t < new Date(FRESH_START_EPOCH).getTime()) {
-            return false;
-          }
-        }
         return true;
       });
 

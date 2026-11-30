@@ -6,13 +6,6 @@ const SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6bm5qZ2tpc3phbWRxd3p4aWtuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NDM4MTYsImV4cCI6MjExMDMxOTgxNn0.kBeIjxBh8-IOOAl6zIIEcAes8buvolMcVY3k244MN-A';
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-const FRESH_START_EPOCH = '2026-11-29T14:30:00.000Z';
-const LEGACY_PURGED_USER_IDS = [
-  '6f18310b-2e0f-4ef6-8bd9-9280b4138c6a',
-  '9e32fb3d-295b-42a0-a312-7684e304a75f',
-  'd65d2430-8f54-4e09-9f19-6250254aacad',
-];
-
 function getSupabaseClient(authHeader?: string) {
   if (SUPABASE_SERVICE_ROLE_KEY) {
     return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
@@ -60,18 +53,8 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      // Filter out legacy purged accounts
-      users = users.filter((u: any) => {
-        if (!u || !u.id) return false;
-        if (LEGACY_PURGED_USER_IDS.includes(u.id)) return false;
-        if (u.created_at) {
-          const t = new Date(u.created_at).getTime();
-          if (!isNaN(t) && t < new Date(FRESH_START_EPOCH).getTime()) {
-            return false;
-          }
-        }
-        return true;
-      });
+      // Filter out invalid records
+      users = users.filter((u: any) => Boolean(u && u.id));
 
       return res.status(200).json({ success: true, count: users.length, data: users });
     }

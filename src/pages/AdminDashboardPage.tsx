@@ -266,7 +266,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       } catch {}
 
       loadedProducts = loadedProducts.filter(
-        (p) => !isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
+        (p) => !isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed'
       );
 
       // Also merge any products stored in safeLocalStorage
@@ -276,12 +276,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           const localProds: Product[] = JSON.parse(savedProd);
           const prodMap = new Map<string, Product>();
           localProds.forEach((p) => {
-            if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+            if (!isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
               prodMap.set(p.id, p);
             }
           });
           loadedProducts.forEach((p) => {
-            if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+            if (!isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
               const existing = prodMap.get(p.id);
               prodMap.set(p.id, {
                 ...p,
@@ -333,8 +333,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         } catch {}
       }
 
-      // Strip any purged test accounts sitewide
-      loadedUsers = loadedUsers.filter((u) => !isItemPurged(u.id));
       setDbUsers(loadedUsers);
 
       // 3. Fetch live wanted requests from Serverless API, Supabase table, AND admin RPC
@@ -455,17 +453,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           const localReqs: WantedRequest[] = JSON.parse(savedWanted);
           const wantedMap = new Map<string, WantedRequest>();
           localReqs.forEach((r) => {
-            if (!isItemPurged(r.id, r.postedDate)) wantedMap.set(r.id, r);
+            if ((r.status as any) !== 'removed') wantedMap.set(r.id, r);
           });
           loadedWanted.forEach((r) => {
-            if (!isItemPurged(r.id, r.postedDate)) wantedMap.set(r.id, r);
+            if ((r.status as any) !== 'removed') wantedMap.set(r.id, r);
           });
           loadedWanted = Array.from(wantedMap.values());
         }
       } catch {}
 
-      // Strip any purged wanted requests sitewide
-      loadedWanted = loadedWanted.filter((r) => !isItemPurged(r.id, r.postedDate));
+      // Keep active wanted requests
+      loadedWanted = loadedWanted.filter((r) => (r.status as any) !== 'removed');
       setDbWantedRequests(loadedWanted);
     } catch (e) {
       console.warn('Error loading admin data:', e);
@@ -490,12 +488,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
     const map = new Map<string, Product>();
     products.forEach((p) => {
-      if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+      if (!isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
         map.set(p.id, p);
       }
     });
     dbProducts.forEach((p) => {
-      if (!isItemPurged(p.id, p.postedDate) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
+      if (!isItemPurged(p.id) && !deletedIds.includes(p.id) && (p.status as any) !== 'removed') {
         const existing = map.get(p.id);
         map.set(p.id, {
           ...p,
@@ -513,16 +511,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       if (saved) {
         const parsed: WantedRequest[] = JSON.parse(saved);
         parsed.forEach((r) => {
-          if (!isItemPurged(r.id, r.postedDate)) map.set(r.id, r);
+          if ((r.status as any) !== 'removed') map.set(r.id, r);
         });
       }
     } catch {}
     wantedRequests.forEach((r) => {
-      if (!isItemPurged(r.id, r.postedDate)) map.set(r.id, r);
+      if ((r.status as any) !== 'removed') map.set(r.id, r);
     });
     // Live database rows from Supabase and Serverless API are authoritative
     dbWantedRequests.forEach((r) => {
-      if (!isItemPurged(r.id, r.postedDate)) map.set(r.id, r);
+      if ((r.status as any) !== 'removed') map.set(r.id, r);
     });
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime()
@@ -532,7 +530,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const currentStudents: Student[] = useMemo(() => {
     const list = dbUsers.length > 0 ? dbUsers : students;
     return list
-      .filter((u: any) => !isItemPurged(u.id))
       .map((u: any) => {
         const localMatch = students.find((s) => s.id === u.id || (u.usn && s.usn === u.usn));
         const isSelf = currentUser && (currentUser.id === u.id || (u.usn && currentUser.usn === u.usn));

@@ -225,7 +225,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         .or(`college_email.ilike.${cleanEmail},usn.ilike.${cleanUsn}`);
 
       if (existingProfiles && existingProfiles.length > 0) {
-        const validProfiles = existingProfiles.filter((p) => !isItemPurged(p.id));
+        const validProfiles = existingProfiles;
         const usnMatch = validProfiles.find(
           (p) => p.usn?.trim().toUpperCase() === cleanUsn
         );
