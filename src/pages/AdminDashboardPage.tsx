@@ -446,14 +446,35 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         }
       } catch {}
 
-      // Also merge any wanted requests stored in safeLocalStorage
+      // Also merge any wanted requests stored in safeLocalStorage & auto-sync to cloud DB
       try {
         const savedWanted = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
         if (savedWanted) {
           const localReqs: WantedRequest[] = JSON.parse(savedWanted);
           const wantedMap = new Map<string, WantedRequest>();
+          const dbIds = new Set(loadedWanted.map((w) => w.id));
+
           localReqs.forEach((r) => {
-            if ((r.status as any) !== 'removed') wantedMap.set(r.id, r);
+            if ((r.status as any) !== 'removed') {
+              wantedMap.set(r.id, r);
+
+              // If item exists locally but not in cloud DB, sync it to /api/wanted-requests
+              if (!dbIds.has(r.id)) {
+                fetch('/api/wanted-requests', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    id: r.id,
+                    title: r.title,
+                    description: r.description || 'Looking for this item on campus.',
+                    category: r.category,
+                    max_budget: r.maxBudget || null,
+                    requester_id: r.studentId || '6f18310b-2e0f-4ef6-8bd9-9280b4138c6a',
+                    status: r.status === 'open' || r.status === 'approved' ? 'approved' : 'pending',
+                  }),
+                }).catch(() => {});
+              }
+            }
           });
           loadedWanted.forEach((r) => {
             if ((r.status as any) !== 'removed') wantedMap.set(r.id, r);

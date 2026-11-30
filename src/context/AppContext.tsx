@@ -542,7 +542,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
 
-      // 2. If API didn't return rows, query direct Supabase table with profile join
+      // 2. If API didn't return rows, try admin RPC then direct Supabase table with profile join
+      if (reqRows.length === 0) {
+        try {
+          const { data: rpcData } = await supabase.rpc('admin_get_all_wanted_requests');
+          if (Array.isArray(rpcData) && rpcData.length > 0) {
+            reqRows = rpcData;
+          }
+        } catch {}
+      }
+
       if (reqRows.length === 0) {
         const { data: joinData, error: joinErr } = await supabase
           .from('wanted_requests')
