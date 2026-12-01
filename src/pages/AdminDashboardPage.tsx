@@ -54,6 +54,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     approveWantedRequest,
     rejectWantedRequest,
     deleteWantedRequest,
+    loadLiveWantedRequests,
     resetDemoData,
     currentUser,
     pushToast,
@@ -156,10 +157,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     pushToast('Admin logged out successfully.', 'info');
   };
 
-  // Live Supabase Admin Data
+  // Live Admin Data (Products & Users from Supabase, Wanted Requests from Upstash Redis)
   const [dbProducts, setDbProducts] = useState<Product[]>([]);
   const [dbUsers, setDbUsers] = useState<any[]>([]);
   const [dbWantedRequests, setDbWantedRequests] = useState<WantedRequest[]>([]);
+  const [wantedBackendConfigured, setWantedBackendConfigured] = useState<boolean | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const fetchAdminData = async () => {
@@ -335,157 +337,86 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
       setDbUsers(loadedUsers);
 
-      // 3. Fetch live wanted requests from Serverless API, Supabase table, AND admin RPC
+      // 3. Fetch live wanted requests from Serverless Upstash Redis API (Zero Supabase dependency)
       let loadedWanted: WantedRequest[] = [];
+      let isRedisConfigured = false;
 
-      // Try serverless backend API first
       try {
-        const apiRes = await fetch('/api/wanted-requests');
+        const apiRes = await fetch('/api/wanted-requests', { cache: 'no-store' });
         if (apiRes.ok) {
           const apiJson = await apiRes.json();
-          if (apiJson && Array.isArray(apiJson.data) && apiJson.data.length > 0) {
-            loadedWanted = apiJson.data.map((row: any) => {
-              const student =
-                loadedUsers.find((u) => u.id === row.requester_id) ||
-                students.find((s) => s.id === row.requester_id);
-              return {
-                id: row.id,
-                title: row.title,
-                category: row.category as ProductCategory,
-                description: row.description || '',
-                maxBudget: row.max_budget ? Number(row.max_budget) : undefined,
-                studentId: row.requester_id,
-                studentName: row.requester?.full_name || row.student_name || student?.full_name || student?.name || 'BMSIT Student',
-                studentUSN: row.requester?.usn || row.student_usn || student?.usn || '1BY24XX000',
-                studentBranch: row.requester?.branch || row.student_branch || student?.branch || 'Engineering',
-                studentAdmissionYear:
-                  Number(row.requester?.admission_year || row.student_admission_year || student?.admission_year || student?.admissionYear) ||
-                  2024,
-                status:
+          isRedisConfigured = Boolean(apiJson?.configured);
+          setWantedBackendConfigured(isRedisConfigured);
+
+          if (apiJson && Array.isArray(apiJson.data)) {
+            loadedWanted = apiJson.data
+              .map((row: any) => {
+                const student =
+                  loadedUsers.find((u) => u.id === (row.studentId || row.requester_id)) ||
+                  students.find((s) => s.id === (row.studentId || row.requester_id));
+                const normalizedStatus =
                   row.status === 'pending' || row.status === 'pending_approval'
                     ? 'pending_approval'
-                    : row.status || 'open',
-                responses: [],
-                postedDate: row.created_at
-                  ? row.created_at.split('T')[0]
-                  : new Date().toISOString().split('T')[0],
-              };
-            });
+                    : row.status === 'approved'
+                    ? 'open'
+                    : row.status || 'open';
+
+                return {
+                  id: row.id,
+                  title: row.title,
+                  category: row.category as ProductCategory,
+                  description: row.description || '',
+                  maxBudget: row.maxBudget ?? (row.max_budget ? Number(row.max_budget) : undefined),
+                  studentId: row.studentId || row.requester_id || 'guest',
+                  studentName:
+                    row.studentName ||
+                    row.requester?.full_name ||
+                    row.student_name ||
+                    student?.full_name ||
+                    student?.name ||
+                    'BMSIT Student',
+                  studentUSN:
+                    row.studentUSN || row.requester?.usn || row.student_usn || student?.usn || '1BY24XX000',
+                  studentBranch:
+                    row.studentBranch ||
+                    row.requester?.branch ||
+                    row.student_branch ||
+                    student?.branch ||
+                    'Engineering',
+                  studentAdmissionYear:
+                    Number(
+                      row.studentAdmissionYear ||
+                        row.requester?.admission_year ||
+                        row.student_admission_year ||
+                        student?.admission_year ||
+                        student?.admissionYear
+                    ) || 2024,
+                  status: normalizedStatus,
+                  responses: Array.isArray(row.responses) ? row.responses : [],
+                  postedDate:
+                    row.postedDate ||
+                    (row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0]),
+                };
+              })
+              .filter((r: WantedRequest) => (r.status as any) !== 'removed');
           }
         }
-      } catch {}
+      } catch (err) {
+        console.warn('Failed to fetch wanted requests from Upstash Redis API:', err);
+      }
 
-      try {
-        const { data: directWanted } = await supabase
-          .from('wanted_requests')
-          .select('*')
-          .order('created_at', { ascending: false });
+      if (!isRedisConfigured) {
+        try {
+          const savedWanted = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
+          if (savedWanted) {
+            const localReqs: WantedRequest[] = JSON.parse(savedWanted);
+            loadedWanted = localReqs.filter((r) => (r.status as any) !== 'removed');
+          }
+        } catch {}
+      }
 
-        if (directWanted && directWanted.length > 0) {
-          const tableMapped = directWanted.map((row: any) => {
-            const student =
-              loadedUsers.find((u) => u.id === row.requester_id) ||
-              students.find((s) => s.id === row.requester_id);
-            return {
-              id: row.id,
-              title: row.title,
-              category: row.category as ProductCategory,
-              description: row.description || '',
-              maxBudget: row.max_budget ? Number(row.max_budget) : undefined,
-              studentId: row.requester_id,
-              studentName: row.student_name || student?.full_name || student?.name || 'BMSIT Student',
-              studentUSN: row.student_usn || student?.usn || '1BY24XX000',
-              studentBranch: row.student_branch || student?.branch || 'Engineering',
-              studentAdmissionYear:
-                Number(row.student_admission_year || student?.admission_year || student?.admissionYear) ||
-                2024,
-              status:
-                row.status === 'pending' || row.status === 'pending_approval'
-                  ? 'pending_approval'
-                  : row.status || 'open',
-              responses: [],
-              postedDate: row.created_at
-                ? row.created_at.split('T')[0]
-                : new Date().toISOString().split('T')[0],
-            };
-          });
-          const wantedMap = new Map<string, WantedRequest>();
-          loadedWanted.forEach((r) => wantedMap.set(r.id, r));
-          tableMapped.forEach((r) => wantedMap.set(r.id, r));
-          loadedWanted = Array.from(wantedMap.values());
-        }
-      } catch {}
-
-      try {
-        const { data: wantedData } = await supabase.rpc('admin_get_all_wanted_requests');
-        if (wantedData && wantedData.length > 0) {
-          const rpcMapped: WantedRequest[] = wantedData.map((row: any) => ({
-            id: row.id,
-            title: row.title,
-            category: row.category as ProductCategory,
-            description: row.description || '',
-            maxBudget: row.max_budget ? Number(row.max_budget) : undefined,
-            studentId: row.requester_id,
-            studentName: row.student_name || 'BMSIT Student',
-            studentUSN: row.student_usn || '1BY24XX000',
-            studentBranch: row.student_branch || 'Engineering',
-            studentAdmissionYear: Number(row.student_admission_year) || 2024,
-            status:
-              row.status === 'pending' || row.status === 'pending_approval'
-                ? 'pending_approval'
-                : row.status || 'open',
-            responses: [],
-            postedDate: row.created_at
-              ? row.created_at.split('T')[0]
-              : new Date().toISOString().split('T')[0],
-          }));
-          const wantedMap = new Map<string, WantedRequest>();
-          loadedWanted.forEach((r) => wantedMap.set(r.id, r));
-          rpcMapped.forEach((r) => wantedMap.set(r.id, r));
-          loadedWanted = Array.from(wantedMap.values());
-        }
-      } catch {}
-
-      // Also merge any wanted requests stored in safeLocalStorage & auto-sync to cloud DB
-      try {
-        const savedWanted = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
-        if (savedWanted) {
-          const localReqs: WantedRequest[] = JSON.parse(savedWanted);
-          const wantedMap = new Map<string, WantedRequest>();
-          const dbIds = new Set(loadedWanted.map((w) => w.id));
-
-          localReqs.forEach((r) => {
-            if ((r.status as any) !== 'removed') {
-              wantedMap.set(r.id, r);
-
-              // If item exists locally but not in cloud DB, sync it to /api/wanted-requests
-              if (!dbIds.has(r.id)) {
-                fetch('/api/wanted-requests', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    id: r.id,
-                    title: r.title,
-                    description: r.description || 'Looking for this item on campus.',
-                    category: r.category,
-                    max_budget: r.maxBudget || null,
-                    requester_id: r.studentId || '6f18310b-2e0f-4ef6-8bd9-9280b4138c6a',
-                    status: r.status === 'open' || r.status === 'approved' ? 'approved' : 'pending',
-                  }),
-                }).catch(() => {});
-              }
-            }
-          });
-          loadedWanted.forEach((r) => {
-            if ((r.status as any) !== 'removed') wantedMap.set(r.id, r);
-          });
-          loadedWanted = Array.from(wantedMap.values());
-        }
-      } catch {}
-
-      // Keep active wanted requests
-      loadedWanted = loadedWanted.filter((r) => (r.status as any) !== 'removed');
       setDbWantedRequests(loadedWanted);
+      loadLiveWantedRequests();
     } catch (e) {
       console.warn('Error loading admin data:', e);
     } finally {
@@ -526,6 +457,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   }, [dbProducts, products]);
 
   const currentWantedRequests = useMemo(() => {
+    // When Upstash Redis is live, it is the single authoritative cross-device source of truth
+    if (wantedBackendConfigured === true) {
+      return [...dbWantedRequests]
+        .filter((r) => (r.status as any) !== 'removed')
+        .sort((a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime());
+    }
+
     const map = new Map<string, WantedRequest>();
     try {
       const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
@@ -539,14 +477,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     wantedRequests.forEach((r) => {
       if ((r.status as any) !== 'removed') map.set(r.id, r);
     });
-    // Live database rows from Supabase and Serverless API are authoritative
     dbWantedRequests.forEach((r) => {
       if ((r.status as any) !== 'removed') map.set(r.id, r);
     });
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime()
     );
-  }, [dbWantedRequests, wantedRequests]);
+  }, [dbWantedRequests, wantedRequests, wantedBackendConfigured]);
 
   const currentStudents: Student[] = useMemo(() => {
     const list = dbUsers.length > 0 ? dbUsers : students;
@@ -620,14 +557,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   };
 
   const handleDeleteWanted = async (id: string) => {
-    deleteWantedRequest(id);
     setDbWantedRequests((prev) => prev.filter((r) => r.id !== id));
-    try {
-      fetch(`/api/wanted-requests?id=${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-      await supabase.from('wanted_requests').delete().eq('id', id);
-      await supabase.rpc('admin_delete_wanted_request', { p_request_id: id });
-    } catch {}
-    pushToast('Wanted request removed by admin.', 'info');
+    deleteWantedRequest(id);
   };
 
   const handlePurgeAllData = async () => {
@@ -762,66 +693,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   };
 
   const handleApproveWanted = (req: WantedRequest) => {
-    approveWantedRequest(req.id);
     setDbWantedRequests((prev) =>
       prev.map((r) => (r.id === req.id ? { ...r, status: 'open' } : r))
     );
-    try {
-      const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
-      if (saved) {
-        const list: WantedRequest[] = JSON.parse(saved);
-        const updated = list.map((r) => (r.id === req.id ? { ...r, status: 'open' as const } : r));
-        safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
-      }
-    } catch {}
-
-    // Serverless backend update
-    fetch('/api/wanted-requests', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: req.id, status: 'approved' }),
-    }).catch(() => {});
-
-    // Supabase direct table update
-    supabase
-      .from('wanted_requests')
-      .update({ status: 'approved' })
-      .eq('id', req.id)
-      .then(({ error }) => {
-        if (error) console.warn('Supabase direct wanted approve error:', error.message);
-      });
+    approveWantedRequest(req.id);
   };
 
   const handleRejectWanted = (req: WantedRequest, reason?: string) => {
     const finalReason = reason || 'Does not comply with BMSIT guidelines';
-    rejectWantedRequest(req.id, finalReason);
     setDbWantedRequests((prev) =>
       prev.map((r) => (r.id === req.id ? { ...r, status: 'rejected' } : r))
     );
-    try {
-      const saved = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
-      if (saved) {
-        const list: WantedRequest[] = JSON.parse(saved);
-        const updated = list.map((r) => (r.id === req.id ? { ...r, status: 'rejected' as const } : r));
-        safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
-      }
-    } catch {}
-
-    // Serverless backend update
-    fetch('/api/wanted-requests', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: req.id, status: 'rejected', reason: finalReason }),
-    }).catch(() => {});
-
-    // Supabase direct table update
-    supabase
-      .from('wanted_requests')
-      .update({ status: 'rejected' })
-      .eq('id', req.id)
-      .then(({ error }) => {
-        if (error) console.warn('Supabase direct wanted reject error:', error.message);
-      });
+    rejectWantedRequest(req.id, finalReason);
   };
 
   if (!isAdminAuthenticated) {
@@ -1272,6 +1155,20 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               </button>
             </div>
           </div>
+
+          {wantedBackendConfigured === false && (
+            <div className="p-4 bg-[#FFE082] rounded-2xl border-2 border-[#1C1C1C] shadow-[3px_3px_0px_#1C1C1C] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="font-head font-bold text-sm text-[#1C1C1C] flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-[#1C1C1C]" />
+                  <span>Cross-Device Sync Ready — Connect Upstash Redis in Vercel (2 Clicks)</span>
+                </div>
+                <p className="text-xs text-[#1C1C1C]/85 leading-relaxed">
+                  Open your <strong>Vercel Project Dashboard &rarr; Storage &rarr; Create Database &rarr; Upstash Redis</strong>, connect it to this project, and click <strong>Redeploy</strong>. Wanted requests will sync across Phone &amp; PC automatically.
+                </p>
+              </div>
+            </div>
+          )}
 
           {currentWantedRequests.filter((r) => {
             if (wantedFilter === 'pending_approval') {

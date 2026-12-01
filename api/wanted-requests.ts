@@ -1,64 +1,153 @@
-import { createClient } from '@supabase/supabase-js';
+const REDIS_HASH_KEY = 'bmsit:wanted_requests_v1';
 
-const SUPABASE_URL = process.env.VITE_SUPABASE_URL || 'https://dznnjgkiszamdqwzxikn.supabase.co';
-const SUPABASE_ANON_KEY =
-  process.env.VITE_SUPABASE_ANON_KEY ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6bm5qZ2tpc3phbWRxd3p4aWtuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NDM4MTYsImV4cCI6MjExMDMxOTgxNn0.kBeIjxBh8-IOOAl6zIIEcAes8buvolMcVY3k244MN-A';
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+interface RedisConfig {
+  url: string;
+  token: string;
+  source: string;
+}
 
-// Cache system token for reliable fallback writes
-let cachedSystemToken: string | null = null;
-let cachedTokenExpiry = 0;
+/**
+ * Resolves Upstash Redis / Vercel KV REST credentials from environment variables.
+ * Supports default Upstash (`UPSTASH_REDIS_REST_*`), Vercel KV (`KV_REST_API_*`),
+ * and any custom-prefixed Vercel Storage Redis connection (`<PREFIX>_REST_API_*` or `<PREFIX>_REDIS_REST_*`).
+ */
+function getRedisConfig(): RedisConfig | null {
+  const candidates: Array<{ urlKey: string; tokenKey: string }> = [
+    { urlKey: 'UPSTASH_REDIS_REST_URL', tokenKey: 'UPSTASH_REDIS_REST_TOKEN' },
+    { urlKey: 'KV_REST_API_URL', tokenKey: 'KV_REST_API_TOKEN' },
+  ];
 
-async function getSystemToken(): Promise<string | null> {
-  if (cachedSystemToken && Date.now() < cachedTokenExpiry) {
-    return cachedSystemToken;
-  }
-  try {
-    const anonSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data } = await anonSupabase.auth.signInWithPassword({
-      email: '24ug1byai018@bmsit.in',
-      password: 'JackyPacky@14',
-    });
-    if (data?.session?.access_token) {
-      cachedSystemToken = data.session.access_token;
-      cachedTokenExpiry = Date.now() + 45 * 60 * 1000; // cache for 45 mins
-      return cachedSystemToken;
+  // Auto-discover any custom prefix set when linking Upstash in Vercel Storage
+  for (const key of Object.keys(process.env)) {
+    if (key.endsWith('_REST_API_URL')) {
+      const prefix = key.slice(0, -'_REST_API_URL'.length);
+      candidates.push({ urlKey: key, tokenKey: `${prefix}_REST_API_TOKEN` });
+    } else if (key.endsWith('_REDIS_REST_URL')) {
+      const prefix = key.slice(0, -'_REDIS_REST_URL'.length);
+      candidates.push({ urlKey: key, tokenKey: `${prefix}_REDIS_REST_TOKEN` });
     }
-  } catch (err) {
-    console.warn('System token auth note:', err);
   }
+
+  for (const { urlKey, tokenKey } of candidates) {
+    const url = process.env[urlKey]?.trim();
+    const token = process.env[tokenKey]?.trim();
+    if (url && token) {
+      return { url: url.replace(/\/+$/, ''), token, source: urlKey };
+    }
+  }
+
   return null;
 }
 
-// Get authorized Supabase client
-async function getAuthorizedClient(authHeader?: string) {
-  if (SUPABASE_SERVICE_ROLE_KEY) {
-    return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
+async function redisCommand<T = any>(config: RedisConfig, command: (string | number)[]): Promise<T> {
+  const res = await fetch(config.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(command),
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Upstash Redis HTTP ${res.status}: ${text || res.statusText}`);
   }
 
-  let token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  if (!token) {
-    token = (await getSystemToken()) || undefined;
+  const json = await res.json();
+  if (json?.error) {
+    throw new Error(`Upstash Redis error: ${json.error}`);
   }
 
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+  return json.result as T;
+}
+
+function generateId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return 'wanted-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+}
+
+function normalizeStatus(status?: string): string {
+  if (!status || status === 'pending' || status === 'pending_approval') {
+    return 'pending_approval';
+  }
+  if (status === 'approved' || status === 'open') {
+    return 'open';
+  }
+  return status;
+}
+
+function parseHashValues(rawResult: any): any[] {
+  const items: any[] = [];
+  if (!rawResult) return items;
+
+  const tryPush = (rawJson: unknown) => {
+    if (typeof rawJson !== 'string') return;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && parsed.id && parsed.status !== 'removed') {
+        items.push(parsed);
+      }
+    } catch {
+      // Skip malformed entry
+    }
+  };
+
+  if (Array.isArray(rawResult)) {
+    // Standard Redis HGETALL flat array: [field1, value1, field2, value2, ...]
+    for (let i = 1; i < rawResult.length; i += 2) {
+      tryPush(rawResult[i]);
+    }
+  } else if (typeof rawResult === 'object') {
+    for (const val of Object.values(rawResult)) {
+      tryPush(val);
+    }
   }
 
-  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: { headers },
+  return items.sort((a, b) => {
+    const ta = new Date(a.createdAt || a.postedDate || 0).getTime();
+    const tb = new Date(b.createdAt || b.postedDate || 0).getTime();
+    return tb - ta;
   });
 }
 
+function buildWantedRecord(body: any, existing?: any) {
+  const nowIso = new Date().toISOString();
+  const id = String(body?.id || existing?.id || generateId());
+  const rawBudget = body?.maxBudget ?? body?.max_budget ?? existing?.maxBudget;
+
+  return {
+    id,
+    title: String(body?.title ?? existing?.title ?? '').trim(),
+    description:
+      String(body?.description ?? existing?.description ?? '').trim() ||
+      'Looking for this item on campus.',
+    category: String(body?.category ?? existing?.category ?? 'Books'),
+    maxBudget: rawBudget !== undefined && rawBudget !== null && rawBudget !== '' ? Number(rawBudget) : undefined,
+    studentId: String(body?.studentId ?? body?.requester_id ?? existing?.studentId ?? 'guest'),
+    studentName: String(body?.studentName ?? body?.student_name ?? existing?.studentName ?? 'BMSIT Student'),
+    studentUSN: String(body?.studentUSN ?? body?.student_usn ?? existing?.studentUSN ?? '1BY24XX000'),
+    studentBranch: String(body?.studentBranch ?? body?.student_branch ?? existing?.studentBranch ?? 'Engineering'),
+    studentAdmissionYear: Number(
+      body?.studentAdmissionYear ?? body?.student_admission_year ?? existing?.studentAdmissionYear ?? 2024
+    ),
+    status: normalizeStatus(body?.status ?? existing?.status ?? 'pending_approval'),
+    postedDate: String(body?.postedDate ?? existing?.postedDate ?? nowIso.split('T')[0]),
+    createdAt: String(body?.createdAt ?? existing?.createdAt ?? nowIso),
+    responses: Array.isArray(body?.responses)
+      ? body.responses
+      : Array.isArray(existing?.responses)
+      ? existing.responses
+      : [],
+    ...(body?.rejectionReason || existing?.rejectionReason
+      ? { rejectionReason: String(body?.rejectionReason ?? existing?.rejectionReason) }
+      : {}),
+  };
+}
+
 export default async function handler(req: any, res: any) {
-  // CORS Configuration
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
@@ -66,220 +155,159 @@ export default async function handler(req: any, res: any) {
     'Access-Control-Allow-Headers',
     'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
   );
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  const authHeader = req.headers.authorization || req.headers.Authorization;
-  const client = await getAuthorizedClient(authHeader);
+  const redis = getRedisConfig();
 
   try {
-    // 1. GET: Fetch all wanted requests (using admin RPC first to bypass RLS)
+    // 1. GET: Return all wanted requests from Upstash Redis
     if (req.method === 'GET') {
-      let requests: any[] = [];
-
-      // Always attempt security definer RPC first (returns all wanted requests regardless of caller RLS)
-      try {
-        const { data: rpcData, error: rpcErr } = await client.rpc('admin_get_all_wanted_requests');
-        if (!rpcErr && Array.isArray(rpcData) && rpcData.length > 0) {
-          requests = rpcData.map((row: any) => ({
-            id: row.id,
-            title: row.title,
-            description: row.description || '',
-            category: row.category,
-            max_budget: row.max_budget,
-            urgency: row.urgency,
-            status: row.status,
-            created_at: row.created_at,
-            requester_id: row.requester_id,
-            student_name: row.student_name,
-            student_usn: row.student_usn,
-            student_branch: row.student_branch,
-            student_admission_year: row.student_admission_year,
-            student_email: row.student_email,
-            requester: {
-              full_name: row.student_name,
-              usn: row.student_usn,
-              branch: row.student_branch,
-              admission_year: row.student_admission_year,
-              college_email: row.student_email,
-            },
-          }));
-        }
-      } catch (err) {
-        console.warn('admin_get_all_wanted_requests note:', err);
-      }
-
-      // If RPC returned no rows, try joined select with profiles
-      if (requests.length === 0) {
-        const { data: joinedData } = await client
-          .from('wanted_requests')
-          .select(`
-            id,
-            title,
-            description,
-            category,
-            max_budget,
-            urgency,
-            status,
-            created_at,
-            requester_id,
-            requester:profiles!requester_id (
-              full_name,
-              usn,
-              branch,
-              admission_year,
-              college_email
-            )
-          `)
-          .order('created_at', { ascending: false });
-
-        if (Array.isArray(joinedData) && joinedData.length > 0) {
-          requests = joinedData;
-        } else {
-          // Direct select
-          const { data: rawData } = await client
-            .from('wanted_requests')
-            .select('*')
-            .order('created_at', { ascending: false });
-          if (Array.isArray(rawData)) {
-            requests = rawData;
-          }
-        }
-      }
-
-      // Filter out any wanted requests marked removed
-      requests = requests.filter((r: any) => {
-        if (!r || !r.id) return false;
-        if (r.status === 'removed') return false;
-        return true;
-      });
-
-      return res.status(200).json({
-        success: true,
-        hasServiceRole: Boolean(SUPABASE_SERVICE_ROLE_KEY),
-        count: requests.length,
-        data: requests,
-      });
-    }
-
-    // 2. POST: Insert or upsert new wanted request
-    if (req.method === 'POST') {
-      const {
-        id,
-        title,
-        description,
-        category,
-        max_budget,
-        urgency,
-        requester_id,
-        status = 'pending',
-      } = req.body || {};
-
-      if (!title) {
-        return res.status(400).json({ success: false, error: 'Title is required' });
-      }
-
-      const payload: Record<string, any> = {
-        title: title.trim(),
-        description: description?.trim() || 'Looking for this item on campus.',
-        category: category || 'Books',
-        max_budget: max_budget ? Number(max_budget) : null,
-        urgency: urgency || 'medium',
-        status: status || 'pending',
-      };
-
-      if (id) {
-        payload.id = id;
-      }
-      if (requester_id) {
-        payload.requester_id = requester_id;
-      } else {
-        payload.requester_id = '6f18310b-2e0f-4ef6-8bd9-9280b4138c6a';
-      }
-
-      // Upsert so duplicate syncs never fail on primary key violation
-      const { data, error } = await client
-        .from('wanted_requests')
-        .upsert(payload)
-        .select()
-        .single();
-
-      if (error) {
-        console.error('Insert wanted request error in API:', error);
-        return res.status(error.code === '42501' ? 403 : 400).json({
-          success: false,
-          error: error.message,
-          code: error.code,
+      if (!redis) {
+        return res.status(200).json({
+          success: true,
+          backend: 'upstash-redis',
+          configured: false,
+          count: 0,
+          data: [],
         });
       }
 
-      return res.status(201).json({
-        success: true,
-        data,
-      });
-    }
-
-    // 3. PATCH: Update wanted request (e.g., status to approved, rejected, open)
-    if (req.method === 'PATCH' || req.method === 'PUT') {
-      const { id, status, reason } = req.body || {};
-
-      if (!id || !status) {
-        return res.status(400).json({ success: false, error: 'Missing id or status' });
-      }
-
-      const updatePayload: Record<string, any> = {
-        status,
-      };
-
-      const { data, error } = await client
-        .from('wanted_requests')
-        .update(updatePayload)
-        .eq('id', id)
-        .select();
-
-      if (error) {
-        console.error('Update wanted request error in API:', error);
-        return res.status(400).json({ success: false, error: error.message });
-      }
+      const rawHash = await redisCommand(redis, ['HGETALL', REDIS_HASH_KEY]);
+      const items = parseHashValues(rawHash);
 
       return res.status(200).json({
         success: true,
-        data,
+        backend: 'upstash-redis',
+        configured: true,
+        count: items.length,
+        data: items,
       });
     }
 
-    // 4. DELETE: Delete a wanted request (or all wanted requests)
+    if (!redis) {
+      return res.status(503).json({
+        success: false,
+        backend: 'upstash-redis',
+        configured: false,
+        error: 'Upstash Redis is not connected in Vercel Storage yet.',
+      });
+    }
+
+    // 2. POST: Create a new wanted request (idempotent by ID so stale syncs never overwrite moderated status)
+    if (req.method === 'POST') {
+      const body = req.body || {};
+      if (!body.title || !String(body.title).trim()) {
+        return res.status(400).json({ success: false, error: 'Title is required' });
+      }
+
+      const id = String(body.id || generateId());
+      const existingRaw = await redisCommand<string | null>(redis, ['HGET', REDIS_HASH_KEY, id]);
+      if (existingRaw) {
+        try {
+          const existing = JSON.parse(existingRaw);
+          return res.status(200).json({
+            success: true,
+            backend: 'upstash-redis',
+            configured: true,
+            alreadyExists: true,
+            data: existing,
+          });
+        } catch {
+          // Overwrite if corrupted
+        }
+      }
+
+      const record = buildWantedRecord({ ...body, id });
+      await redisCommand(redis, ['HSET', REDIS_HASH_KEY, id, JSON.stringify(record)]);
+
+      return res.status(201).json({
+        success: true,
+        backend: 'upstash-redis',
+        configured: true,
+        data: record,
+      });
+    }
+
+    // 3. PATCH / PUT: Update status (open/rejected/fulfilled/expired) or edit details
+    if (req.method === 'PATCH' || req.method === 'PUT') {
+      const { id, status, reason, updates, fallbackItem } = req.body || {};
+      if (!id) {
+        return res.status(400).json({ success: false, error: 'Missing wanted request id' });
+      }
+
+      const existingRaw = await redisCommand<string | null>(redis, ['HGET', REDIS_HASH_KEY, String(id)]);
+      let existing: any = null;
+      if (existingRaw) {
+        try {
+          existing = JSON.parse(existingRaw);
+        } catch {
+          existing = null;
+        }
+      }
+
+      const base = existing || fallbackItem;
+      if (!base) {
+        return res.status(404).json({ success: false, error: 'Wanted request not found' });
+      }
+
+      const merged = buildWantedRecord(
+        {
+          ...base,
+          ...(updates || {}),
+          id: String(id),
+          ...(status ? { status: normalizeStatus(status) } : {}),
+          ...(reason ? { rejectionReason: reason } : {}),
+        },
+        base
+      );
+
+      await redisCommand(redis, ['HSET', REDIS_HASH_KEY, String(id), JSON.stringify(merged)]);
+
+      return res.status(200).json({
+        success: true,
+        backend: 'upstash-redis',
+        configured: true,
+        data: merged,
+      });
+    }
+
+    // 4. DELETE: Remove a wanted request or wipe all wanted requests
     if (req.method === 'DELETE') {
-      const id = req.query.id || req.body?.id;
+      const id = req.query?.id || req.body?.id;
       if (!id) {
         return res.status(400).json({ success: false, error: 'Missing id' });
       }
 
-      if (id === 'all') {
-        try {
-          await client.from('wanted_requests').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-        } catch {}
-        return res.status(200).json({ success: true, message: 'All wanted requests purged' });
+      if (String(id) === 'all') {
+        await redisCommand(redis, ['DEL', REDIS_HASH_KEY]);
+        return res.status(200).json({
+          success: true,
+          backend: 'upstash-redis',
+          configured: true,
+          message: 'All wanted requests purged',
+        });
       }
 
-      // 1. Call security definer delete procedure
-      try {
-        await client.rpc('admin_delete_wanted_request', { p_request_id: id });
-      } catch {}
-
-      // 2. Direct client delete
-      try {
-        await client.from('wanted_requests').delete().eq('id', id);
-      } catch {}
-
-      return res.status(200).json({ success: true, deletedId: id });
+      await redisCommand(redis, ['HDEL', REDIS_HASH_KEY, String(id)]);
+      return res.status(200).json({
+        success: true,
+        backend: 'upstash-redis',
+        configured: true,
+        deletedId: String(id),
+      });
     }
 
     return res.status(405).json({ success: false, error: 'Method not allowed' });
   } catch (err: any) {
-    console.error('Wanted requests API error:', err);
-    return res.status(500).json({ success: false, error: err.message || 'Server error' });
+    console.error('Wanted requests Redis API error:', err);
+    return res.status(500).json({
+      success: false,
+      backend: 'upstash-redis',
+      error: err.message || 'Server error',
+    });
   }
 }

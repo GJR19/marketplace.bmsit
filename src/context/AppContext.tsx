@@ -280,9 +280,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [products]);
 
   useEffect(() => {
-    if (wantedRequests.length > 0) {
-      safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(wantedRequests));
-    }
+    safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(wantedRequests));
   }, [wantedRequests]);
 
   useEffect(() => {
@@ -526,107 +524,85 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Supabase & Serverless Live Wanted Requests Hydration
+  // Serverless Upstash Redis Live Wanted Requests Hydration (Zero Supabase dependency)
   const loadLiveWantedRequests = async () => {
     try {
-      let reqRows: any[] = [];
+      const apiRes = await fetch('/api/wanted-requests', { cache: 'no-store' });
+      if (!apiRes.ok) return;
 
-      // 1. Try serverless backend API first (/api/wanted-requests)
-      try {
-        const apiRes = await fetch('/api/wanted-requests');
-        if (apiRes.ok) {
-          const apiJson = await apiRes.json();
-          if (apiJson && Array.isArray(apiJson.data) && apiJson.data.length > 0) {
-            reqRows = apiJson.data;
-          }
-        }
-      } catch {}
+      const apiJson = await apiRes.json();
+      if (!apiJson || !Array.isArray(apiJson.data)) return;
 
-      // 2. If API didn't return rows, try admin RPC then direct Supabase table with profile join
-      if (reqRows.length === 0) {
-        try {
-          const { data: rpcData } = await supabase.rpc('admin_get_all_wanted_requests');
-          if (Array.isArray(rpcData) && rpcData.length > 0) {
-            reqRows = rpcData;
-          }
-        } catch {}
-      }
+      const mapRow = (row: any): WantedRequest => {
+        const matchedProfile = students.find((s) => s.id === (row.studentId || row.requester_id));
+        const normalizedStatus =
+          row.status === 'pending' || row.status === 'pending_approval'
+            ? 'pending_approval'
+            : row.status === 'approved'
+            ? 'open'
+            : row.status || 'open';
 
-      if (reqRows.length === 0) {
-        const { data: joinData, error: joinErr } = await supabase
-          .from('wanted_requests')
-          .select(`
-            id,
-            title,
-            description,
-            category,
-            max_budget,
-            urgency,
-            status,
-            created_at,
-            requester_id,
-            requester:profiles!requester_id (
-              full_name,
-              usn,
-              branch,
-              admission_year,
-              college_email
-            )
-          `)
-          .order('created_at', { ascending: false });
+        return {
+          id: row.id,
+          title: row.title,
+          category: row.category as ProductCategory,
+          description: row.description || '',
+          maxBudget: row.maxBudget ?? (row.max_budget ? Number(row.max_budget) : undefined),
+          studentId: row.studentId || row.requester_id || 'guest',
+          studentName: row.studentName || row.requester?.full_name || row.student_name || matchedProfile?.name || 'BMSIT Student',
+          studentUSN: row.studentUSN || row.requester?.usn || row.student_usn || matchedProfile?.usn || '1BY24XX000',
+          studentBranch: row.studentBranch || row.requester?.branch || row.student_branch || matchedProfile?.branch || 'Engineering',
+          studentAdmissionYear: Number(
+            row.studentAdmissionYear || row.requester?.admission_year || row.student_admission_year || matchedProfile?.admissionYear
+          ) || 2024,
+          status: normalizedStatus,
+          responses: Array.isArray(row.responses) ? row.responses : [],
+          postedDate: row.postedDate || (row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0]),
+        };
+      };
 
-        if (!joinErr && joinData && joinData.length > 0) {
-          reqRows = joinData;
-        } else {
-          // Fallback to direct select without relational join
-          const { data: fallbackData } = await supabase
-            .from('wanted_requests')
-            .select('*')
-            .order('created_at', { ascending: false });
-          if (fallbackData && fallbackData.length > 0) {
-            reqRows = fallbackData;
-          }
-        }
-      }
+      let liveReqs: WantedRequest[] = apiJson.data
+        .map(mapRow)
+        .filter((r: WantedRequest) => (r.status as any) !== 'removed');
 
-      if (reqRows.length > 0) {
-        const liveReqs: WantedRequest[] = reqRows.map((row: any) => {
-          const matchedProfile = students.find((s) => s.id === row.requester_id);
-          return {
-            id: row.id,
-            title: row.title,
-            category: row.category as ProductCategory,
-            description: row.description || '',
-            maxBudget: row.max_budget ? Number(row.max_budget) : undefined,
-            studentId: row.requester_id,
-            studentName: row.requester?.full_name || row.student_name || matchedProfile?.name || 'BMSIT Student',
-            studentUSN: row.requester?.usn || row.student_usn || matchedProfile?.usn || '1BY24XX000',
-            studentBranch: row.requester?.branch || row.student_branch || matchedProfile?.branch || 'Engineering',
-            studentAdmissionYear: Number(row.requester?.admission_year || row.student_admission_year || matchedProfile?.admissionYear) || 2024,
-            status: (row.status === 'pending' || row.status === 'pending_approval') ? 'pending_approval' : (row.status || 'open'),
-            responses: [],
-            postedDate: row.created_at ? row.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
-          };
-        }).filter((r) => (r.status as any) !== 'removed');
+      if (apiJson.configured) {
+        // One-time migration: push any pre-existing local wanted requests on this device into Redis once
+        const migrationKey = 'marketplace_bmsit_wanted_redis_migrated_v1';
+        if (safeLocalStorage.getItem(migrationKey) !== 'true') {
+          safeLocalStorage.setItem(migrationKey, 'true');
+          try {
+            const localRaw = safeLocalStorage.getItem(STORAGE_KEYS.WANTED);
+            const localReqs: WantedRequest[] = localRaw ? JSON.parse(localRaw) : [];
+            const remoteIds = new Set(liveReqs.map((r) => r.id));
+            const toMigrate = localReqs.filter((r) => r && r.id && !remoteIds.has(r.id) && (r.status as any) !== 'removed');
 
-        setWantedRequests((prev) => {
-          const map = new Map<string, WantedRequest>();
-          prev.forEach((r) => {
-            if ((r.status as any) !== 'removed') {
-              map.set(r.id, r);
+            if (toMigrate.length > 0) {
+              await Promise.all(
+                toMigrate.map((item) =>
+                  fetch('/api/wanted-requests', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(item),
+                  }).catch(() => {})
+                )
+              );
+              const refreshRes = await fetch('/api/wanted-requests', { cache: 'no-store' });
+              if (refreshRes.ok) {
+                const refreshJson = await refreshRes.json();
+                if (Array.isArray(refreshJson?.data)) {
+                  liveReqs = refreshJson.data.map(mapRow).filter((r: WantedRequest) => (r.status as any) !== 'removed');
+                }
+              }
             }
-          });
-          liveReqs.forEach((r) => {
-            if ((r.status as any) !== 'removed') {
-              map.set(r.id, r);
-            }
-          });
-          const merged = Array.from(map.values()).sort(
-            (a, b) => new Date(b.postedDate).getTime() - new Date(a.postedDate).getTime()
-          );
-          safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(merged));
-          return merged;
-        });
+          } catch {}
+        }
+
+        // Redis is the single source of truth across all devices
+        setWantedRequests(liveReqs);
+        safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(liveReqs));
+      } else if (liveReqs.length > 0) {
+        setWantedRequests(liveReqs);
+        safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(liveReqs));
       }
     } catch (err) {
       console.warn('Failed to fetch wanted requests:', err);
@@ -702,30 +678,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadLiveReports();
     loadLiveStudents();
 
-    // Realtime channel for live cross-device synchronization of wanted requests
-    const wantedChannel = supabase
-      .channel('public:wanted_requests_channel')
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'wanted_requests',
-        },
-        () => {
-          loadLiveWantedRequests();
-        }
-      )
-      .subscribe();
-
-    // Periodic poll every 20 seconds to keep all devices in sync
+    // Periodic poll every 10 seconds + focus sync to keep wanted requests synced across all devices
     const pollInterval = setInterval(() => {
       loadLiveWantedRequests();
-    }, 20000);
+    }, 10000);
+
+    const handleFocusSync = () => {
+      if (document.visibilityState === 'visible') {
+        loadLiveWantedRequests();
+      }
+    };
+    window.addEventListener('focus', handleFocusSync);
+    document.addEventListener('visibilitychange', handleFocusSync);
 
     return () => {
-      supabase.removeChannel(wantedChannel);
       clearInterval(pollInterval);
+      window.removeEventListener('focus', handleFocusSync);
+      document.removeEventListener('visibilitychange', handleFocusSync);
     };
   }, []);
 
@@ -1436,16 +1405,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const isInCompare = (productId: string) => compareList.includes(productId);
   const clearCompare = () => setCompareList([]);
 
-  // Wanted Requests
+  // Wanted Requests (Stored in Upstash Redis via /api/wanted-requests)
   const addWantedRequest = (
     requestData: Omit<WantedRequest, 'id' | 'postedDate' | 'responses' | 'status'>
   ): WantedRequest => {
     const reqId = generateUUID();
+    const nowIso = new Date().toISOString();
     const newReq: WantedRequest = {
       ...requestData,
       id: reqId,
       status: 'pending_approval',
-      postedDate: new Date().toISOString().split('T')[0],
+      postedDate: nowIso.split('T')[0],
       responses: [],
     };
 
@@ -1455,57 +1425,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
 
-    const requesterUuid = isUUID(currentUser?.id) && currentUser.id !== 'guest' ? currentUser.id : undefined;
-
-    // 1. Dispatch to serverless endpoint /api/wanted-requests with auth session token
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      const authHeader = session?.access_token ? `Bearer ${session.access_token}` : undefined;
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authHeader) headers['Authorization'] = authHeader;
-
-      fetch('/api/wanted-requests', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          id: reqId,
-          title: newReq.title,
-          description: newReq.description || 'Looking for this item on campus.',
-          category: newReq.category,
-          max_budget: newReq.maxBudget || null,
-          urgency: 'medium',
-          status: 'pending',
-          requester_id: requesterUuid || (session?.user?.id && isUUID(session.user.id) ? session.user.id : undefined),
-        }),
-      })
-        .then(async (res) => {
-          if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
-            console.warn('Backend wanted request insert warning:', errData);
-          } else {
-            loadLiveWantedRequests();
+    // Save to serverless Upstash Redis backend
+    fetch('/api/wanted-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...newReq,
+        createdAt: nowIso,
+      }),
+    })
+      .then(async (res) => {
+        if (res.ok) {
+          loadLiveWantedRequests();
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          console.warn('Backend wanted request insert warning:', errData);
+          if (errData?.configured === false) {
+            pushToast('Saved locally. Connect Upstash Redis in Vercel Storage for cross-device sync.', 'warning');
           }
-        })
-        .catch((e) => console.warn('Backend wanted request insert fetch err:', e));
-    });
-
-    // 2. Direct client insert into Supabase with pending status
-    if (requesterUuid) {
-      supabase
-        .from('wanted_requests')
-        .insert({
-          id: reqId,
-          title: newReq.title,
-          description: newReq.description || 'Looking for this item on campus.',
-          category: newReq.category,
-          max_budget: newReq.maxBudget || null,
-          urgency: 'medium',
-          requester_id: requesterUuid,
-          status: 'pending',
-        })
-        .then(({ error }) => {
-          if (error) console.warn('Supabase wanted request direct insert error:', error.message);
-        });
-    }
+        }
+      })
+      .catch((e) => console.warn('Backend wanted request insert fetch err:', e));
 
     // Dispatch automated email alert to admin
     fetch('/api/send-email', {
@@ -1550,33 +1490,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const approveWantedRequest = (id: string) => {
-    setWantedRequests((prev) => {
-      const updated = prev.map((r) => (r.id === id ? { ...r, status: 'open' as const } : r));
-      safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
-      return updated;
-    });
-
-    // 1. Serverless backend update
-    fetch('/api/wanted-requests', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, status: 'approved' }),
-    }).catch(() => {});
-
-    // 2. Update status in Supabase table directly
-    supabase
-      .from('wanted_requests')
-      .update({ status: 'approved' })
-      .eq('id', id)
-      .then(({ error }) => {
-        if (error) console.warn('Supabase wanted request approve error:', error.message);
-      });
-
-    // Also call RPC if defined (catch updated_at mismatch silently)
-    try {
-      supabase.rpc('admin_approve_wanted_request', { p_request_id: id }).then(() => {});
-    } catch {}
-
     let target = wantedRequests.find((r) => r.id === id);
     if (!target) {
       try {
@@ -1587,6 +1500,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
     }
+
+    setWantedRequests((prev) => {
+      const updated = prev.map((r) => (r.id === id ? { ...r, status: 'open' as const } : r));
+      safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
+      return updated;
+    });
+
+    // Update status in Upstash Redis backend
+    fetch('/api/wanted-requests', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, status: 'open', fallbackItem: target }),
+    })
+      .then((res) => {
+        if (res.ok) loadLiveWantedRequests();
+      })
+      .catch(() => {});
+
     if (!target) {
       triggerConfetti();
       pushToast('Wanted request approved!', 'success');
@@ -1665,28 +1596,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const rejectWantedRequest = (id: string, reason?: string) => {
-    setWantedRequests((prev) => {
-      const updated = prev.map((r) => (r.id === id ? { ...r, status: 'rejected' as const } : r));
-      safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
-      return updated;
-    });
-
-    // 1. Serverless backend update
-    fetch('/api/wanted-requests', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, status: 'rejected', reason }),
-    }).catch(() => {});
-
-    // 2. Update status in Supabase table directly
-    supabase
-      .from('wanted_requests')
-      .update({ status: 'rejected' })
-      .eq('id', id)
-      .then(({ error }) => {
-        if (error) console.warn('Supabase wanted request reject error:', error.message);
-      });
-
     let target = wantedRequests.find((r) => r.id === id);
     if (!target) {
       try {
@@ -1697,6 +1606,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
     }
+
+    setWantedRequests((prev) => {
+      const updated = prev.map((r) => (r.id === id ? { ...r, status: 'rejected' as const } : r));
+      safeLocalStorage.setItem(STORAGE_KEYS.WANTED, JSON.stringify(updated));
+      return updated;
+    });
+
+    // Update status in Upstash Redis backend
+    fetch('/api/wanted-requests', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, status: 'rejected', reason, fallbackItem: target }),
+    })
+      .then((res) => {
+        if (res.ok) loadLiveWantedRequests();
+      })
+      .catch(() => {});
+
     if (!target) {
       pushToast('Wanted request rejected.', 'info');
       return;
@@ -1722,6 +1649,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setWantedRequests((prev) =>
       prev.map((r) => (r.id === id ? { ...r, ...updates } : r))
     );
+    fetch('/api/wanted-requests', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, updates }),
+    }).catch(() => {});
     pushToast('Wanted request updated.', 'success');
   };
 
@@ -1732,19 +1664,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
 
-    // 1. Serverless backend delete
+    // Delete from Upstash Redis backend
     fetch(`/api/wanted-requests?id=${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }).catch(() => {});
 
-    // 2. Direct Supabase delete
-    supabase
-      .from('wanted_requests')
-      .delete()
-      .eq('id', id)
-      .then(({ error }) => {
-        if (error) console.warn('Supabase wanted request delete error:', error.message);
-      });
     pushToast('Wanted request deleted.', 'info');
   };
 
@@ -1752,6 +1676,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setWantedRequests((prev) =>
       prev.map((r) => (r.id === id ? { ...r, status } : r))
     );
+    fetch('/api/wanted-requests', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, status }),
+    }).catch(() => {});
     pushToast(`Wanted request marked as ${status}.`, 'info');
   };
 
